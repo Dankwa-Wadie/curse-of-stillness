@@ -1,4 +1,4 @@
-# 🏰 ASCII Gate: How a 49 KB HTML File Became a Ray-Traced Castle
+# ASCII Gate: How a 49 KB HTML File Became a Ray-Traced Castle
 
 > *"Same castle, same file. It started as a text renderer that tracked open row-spans per screen column so you could see through the gate's arch. It ended as a WebGL2 ray marcher with mortar between every brick, plus a G key that brings the ASCII back."*
 

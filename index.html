@@ -1,0 +1,944 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ASCII Gate</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070a; overflow: hidden; }
+  canvas { display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="g"></canvas>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// World: a heightmap everywhere, except gate cells. A gate cell stores a floor,
+// a roof, and an arch curve, so it has two solid slabs with an open gap between.
+// The renderer tracks open row-spans per screen column (not one horizon line),
+// so it can see through the gap and still draw what's above and below it.
+// ---------------------------------------------------------------------------
+const N = 1024, C = N >> 1, BASE = 12, WATER = 8, WALL = 8;
+const MAXD = 220, MAXH = 80, EYE = 1.6, HEIGHT = 1.75, STEP = 0.65, TANH = Math.tan(35 * Math.PI / 180);
+
+const ground = new Float32Array(N * N);  // natural terrain, sampled bilinearly
+const kind   = new Uint8Array(N * N);    // 0 natural, 1 structure column, 2 gate
+const sH     = new Float32Array(N * N);  // structure top (nearest sampled)
+const mat    = new Uint8Array(N * N);    // 0 grass 1 rock 2 sand 3 water 4 stone 5 dirt
+const light  = new Float32Array(N * N);
+const gid    = new Int8Array(N * N).fill(-1);
+const gFloor = new Float32Array(N * N), gRoof = new Float32Array(N * N);
+// Arch curve: underside = spring + rise * sqrt(1 - u^2), u across the opening.
+const gates = [{ axis: 0, c: C + 0.5, hw: 3.5, spring: BASE + 3.2, rise: 3.3 }];
+
+function archUnder(g, wx, wy) {
+  let u = ((g.axis === 0 ? wx : wy) - g.c) / g.hw;
+  if (u < -1) u = -1; else if (u > 1) u = 1;
+  return g.spring + g.rise * Math.sqrt(1 - u * u);
+}
+
+// --- noise -----------------------------------------------------------------
+function hash(x, y) {
+  let h = (x * 374761393 + y * 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y) { let s = 0, a = 0.5, f = 1; for (let i = 0; i < 5; i++) { s += a * vnoise(x * f, y * f); f *= 2; a *= 0.5; } return s; }
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// --- build world -------------------------------------------------------------
+for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+  const i = y * N + x, dx = x - C, dy = y - C, r = Math.max(Math.abs(dx), Math.abs(dy));
+  const ridge = 1 - Math.abs(2 * fbm(x / 90 + 11, y / 90 + 5) - 1);
+  let h = 2 + fbm(x / 48 + 3.1, y / 48 + 7.7) * 22 + ridge * ridge * 22;
+  h += smooth(0.4, 0.75, fbm(x / 260 + 40, y / 260 + 9)) * ridge * 26;          // large-scale mountain ranges
+  h = BASE * (1 - smooth(30, 120, r)) + h * smooth(30, 120, r);
+  const edge = Math.min(x, y, N - 1 - x, N - 1 - y);
+  h = 2 + (h - 2) * smooth(0, 70, edge);
+  ground[i] = h;
+
+  if (r < 20) { ground[i] = BASE; mat[i] = 5; }
+  if (r >= 20 && r <= 22) {                                   // curtain wall
+    kind[i] = 1; mat[i] = 4; sH[i] = BASE + WALL;
+    if (r === 22 && ((dx + dy) >> 1 & 1)) sH[i] += 1.2;       // merlons on the outer edge
+  }
+  if (dy >= 20 && dy <= 22 && Math.abs(dx) <= 3) {            // the gate: floor + roof + arch
+    kind[i] = 2; gid[i] = 0; mat[i] = 4; gFloor[i] = BASE; gRoof[i] = BASE + WALL; ground[i] = BASE;
+  }
+  if (dx >= 17 && dx <= 19 && dy >= 2 && dy <= 19) {          // stairs up the inside of the east wall
+    kind[i] = 1; mat[i] = 4; sH[i] = BASE + Math.min(WALL, dy - 1);
+  }
+  if (Math.abs(dx) <= 3 && dy >= -12 && dy <= -6) { kind[i] = 1; mat[i] = 4; sH[i] = BASE + 16; } // keep
+  if (kind[i] === 0 && Math.abs(dx) <= 2 && dy > 22 && dy < 60) mat[i] = 5;                      // road
+}
+// natural materials + slope
+const gAt = (x, y) => ground[Math.min(N - 1, Math.max(0, y)) * N + Math.min(N - 1, Math.max(0, x))];
+for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+  const i = y * N + x;
+  if (kind[i] !== 0 || mat[i] === 5) continue;
+  const gx = (gAt(x + 1, y) - gAt(x - 1, y)) / 2, gy = (gAt(x, y + 1) - gAt(x, y - 1)) / 2;
+  const slope = Math.hypot(gx, gy);
+  mat[i] = ground[i] < WATER + 0.7 ? 2 : slope > 1.1 ? 1 : 0;
+}
+// Vegetation. One tree per TB x TB block at most, jittered inside it so canopies never
+// cross into a neighbouring block; a sample only has to check its own block.
+// type: 0 none, 1 pine, 2 leafy tree, 3 bush
+const TB = 5, TN = N / TB | 0;
+const tType = new Uint8Array(TN * TN), tX = new Float32Array(TN * TN), tY = new Float32Array(TN * TN),
+      tG = new Float32Array(TN * TN), tH = new Float32Array(TN * TN), tR = new Float32Array(TN * TN);
+const treeTop = new Float32Array(N * N);   // canopy height per cell, used only for shadows
+for (let by = 0; by < TN; by++) for (let bx = 0; bx < TN; bx++) {
+  const b = by * TN + bx, r0 = hash(bx * 7 + 1, by * 13 + 5), r1 = hash(bx + 99, by + 3), r2 = hash(bx * 3 + 11, by * 5 + 17);
+  const cx = bx * TB + 1.8 + r1 * 1.4, cy = by * TB + 1.8 + r2 * 1.4, ix = cx | 0, iy = cy | 0, i = iy * N + ix;
+  if (kind[i] !== 0 || mat[i] !== 0) continue;                         // grass only: no rock, sand, water, road
+  if (Math.max(Math.abs(ix - C), Math.abs(iy - C)) < 34) continue;      // keep the castle surroundings open
+  const forest = fbm(cx / 110 + 50, cy / 110 + 20);
+  const g = bilerp(cx, cy);
+  let t = 0;
+  if (r0 < (forest - 0.42) * 2.6) t = g > 22 || forest > 0.6 ? 1 : (r1 < 0.6 ? 1 : 2);
+  else if (r0 > 0.93) t = 3;
+  else if (r0 > 0.88) t = 2;
+  if (!t) continue;
+  tType[b] = t; tX[b] = cx; tY[b] = cy; tG[b] = g;
+  tH[b] = t === 1 ? 9 + r2 * 7 : t === 2 ? 6 + r2 * 3 : 0.8 + r2 * 0.5;
+  tR[b] = t === 1 ? 1.4 + r1 * 0.35 : t === 2 ? 1.75 : 0.75 + r1 * 0.3;
+  for (let y = iy - 2; y <= iy + 2; y++) for (let x = ix - 2; x <= ix + 2; x++) {
+    const rr = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+    if (rr < tR[b]) treeTop[y * N + x] = Math.max(treeTop[y * N + x], g + tH[b] * (t === 1 ? 1 - 0.75 * rr / tR[b] : 1));
+  }
+}
+
+// lighting with terrain + structure + tree shadows
+const SUN = (() => { const v = [0.45, 0.6, 0.48], l = Math.hypot(...v); return v.map(a => a / l); })();
+const [SX, SY, SZ] = SUN, SH_ = Math.hypot(SX, SY);
+function topH(i) { return kind[i] === 1 ? sH[i] : kind[i] === 2 ? gRoof[i] : Math.max(ground[i], WATER); }
+for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+  const i = y * N + x;
+  let nx = 0, ny = 0, nz = 1;
+  if (kind[i] === 0) {
+    nx = -(gAt(x + 1, y) - gAt(x - 1, y)) / 2; ny = -(gAt(x, y + 1) - gAt(x, y - 1)) / 2;
+    const l = Math.hypot(nx, ny, 1); nx /= l; ny /= l; nz = 1 / l;
+  }
+  let L = Math.max(0, nx * SX + ny * SY + nz * SZ);
+  const t0 = topH(i) + 0.05;
+  for (let s = 0.7; s < 90; s += 0.5) {
+    const cx = Math.floor(x + 0.5 + SX / SH_ * s), cy = Math.floor(y + 0.5 + SY / SH_ * s);
+    if (cx < 0 || cy < 0 || cx >= N || cy >= N) break;
+    const z = t0 + SZ / SH_ * s;
+    if (z > MAXH) break;
+    const j = cy * N + cx;
+    if (topH(j) > z || treeTop[j] > z) { L *= 0.3; break; }
+  }
+  light[i] = 0.18 + 0.82 * L;
+}
+
+// --- GPU renderer (WebGL2) -----------------------------------------------------
+// One ray per screen pixel, marched through the same world data the CPU renderer uses:
+// the heightmap, structure columns, gate cells (floor + roof + arch) and trees, all uploaded
+// as textures. Moving and idle look identical because every frame is full resolution.
+// The ASCII grid becomes an optional overlay pass (G cycles off / subtle / strong).
+// Falls back to the CPU character renderer if WebGL2 is unavailable or a shader fails.
+const gcv = document.getElementById('g');
+let gl = gcv.getContext('webgl2', { antialias: false, alpha: false });
+let GLR = null;                           // GL resources once set up
+let RS = 1;                               // render scale relative to CSS pixels; adapts to frame rate, [ ] nudge it
+let autoRS = true, frameMsAvg = 16;
+const GLYPH_MODES = [0, 0.08, 0.45];
+let glyphMode = 0;                        // overlay off by default; G turns it on
+
+const VS = `#version 300 es
+in vec2 a; void main() { gl_Position = vec4(a, 0., 1.); }`;
+
+const SCENE_FS = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+uniform sampler2D tGround, tCell, tTreeA, tTreeB, tMax;
+uniform vec3 uPos, uFwd, uRight, uUp, uSun;
+uniform vec2 uRes;
+uniform float uTanH, uTime;
+uniform vec4 uGate;                         // centre x, half width, spring, rise
+const float N_ = ${N}.0, TB_ = ${TB}.0, TN_ = ${TN}.0, WATER_ = ${WATER}.0, MAXD_ = ${MAXD}.0, MAXH_ = ${MAXH}.0;
+out vec4 o;
+
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + 1.), u.x), u.y);
+}
+float fbm(vec2 p) { float s = 0., a = .5; for (int i = 0; i < 5; i++) { s += a * vnoise(p); p *= 2.03; a *= .5; } return s; }
+
+float groundAt(vec2 p) {
+  vec2 f = p - .5, i = floor(f), t = f - i;
+  ivec2 a = clamp(ivec2(i), ivec2(0), ivec2(int(N_) - 2));
+  float h00 = texelFetch(tGround, a, 0).r, h10 = texelFetch(tGround, a + ivec2(1, 0), 0).r;
+  float h01 = texelFetch(tGround, a + ivec2(0, 1), 0).r, h11 = texelFetch(tGround, a + ivec2(1, 1), 0).r;
+  return mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y);
+}
+float archUnder(vec2 p) { float u = clamp((p.x - uGate.x) / uGate.y, -1., 1.); return uGate.z + uGate.w * sqrt(1. - u * u); }
+
+// Solid test. Returns material (or -1) and sets gK, the kind of surface:
+// 0 terrain, 1 structure, 2 gate floor, 3 gate roof/arch, 4 trunk, 5 pine, 6 leafy, 7 bush, 8 water
+int gK; vec4 gTree; float gTreeR;
+int solid(vec3 p) {
+  ivec2 c = ivec2(floor(p.xy));
+  if (c.x < 0 || c.y < 0 || c.x >= int(N_) || c.y >= int(N_)) { gK = 8; return p.z < WATER_ ? 3 : -1; }
+  vec4 cd = texelFetch(tCell, c, 0);
+  int k = int(cd.r + .5);
+  if (k == 1) { gK = 1; return p.z < cd.b ? 4 : -1; }
+  if (k == 2) {
+    if (p.z < cd.a) { gK = 2; return 5; }
+    if (p.z < cd.b && p.z > archUnder(p.xy)) { gK = 3; return 4; }
+    return -1;
+  }
+  float h = groundAt(p.xy);
+  if (p.z < max(h, WATER_)) { if (h < WATER_) { gK = 8; return 3; } gK = 0; return int(cd.g + .5); }
+  ivec2 b = c / int(TB_);
+  if (b.x >= int(TN_) || b.y >= int(TN_)) return -1;
+  vec4 tb = texelFetch(tTreeB, b, 0);
+  int tt = int(tb.r + .5);
+  if (tt == 0) return -1;
+  vec4 ta = texelFetch(tTreeA, b, 0);
+  float R = tb.g, g = ta.z, th = ta.w, r = length(p.xy - ta.xy);
+  gTree = ta; gTreeR = R;
+  if (tt == 3) {
+    float q = r / (R * (.85 + .3 * vnoise(p.xy * 3. + p.z * 2.)));
+    if (q < 1. && p.z < g + th * sqrt(1. - q * q)) { gK = 7; return 9; }
+    return -1;
+  }
+  if (r < .3 && p.z < g + th * .85) { gK = 4; return 6; }
+  if (tt == 1) {                                         // pine: stacked tiers
+    float top = g + th, bot = g + th * .28;
+    if (p.z > bot && p.z < top) {
+      float s = (top - p.z) / (top - bot), tier = .62 + .38 * fract((top - p.z) * .55);
+      if (r < R * s * tier + .12) { gK = 5; return 7; }
+    }
+  } else {                                               // leafy: lumpy squashed sphere
+    vec3 d = vec3(p.xy - ta.xy, (p.z - (g + th * .72)) / 1.2);
+    if (length(d) < R * (.82 + .3 * vnoise(p.xy * 1.7 + p.z * 1.3))) { gK = 6; return 8; }
+  }
+  return -1;
+}
+
+vec3 sky(vec3 rd) {
+  float e = max(rd.z, 0.);
+  vec3 c = mix(vec3(.62, .73, .90), vec3(.20, .40, .80), pow(e, .55));
+  float s = max(dot(rd, uSun), 0.);
+  c += vec3(1., .92, .75) * (pow(s, 900.) * 4. + pow(s, 12.) * .22);
+  if (rd.z > .005) {
+    vec2 uv = rd.xy / (rd.z + .08) * .55 + uTime * .006;
+    float cl = fbm(uv * 1.3), cov = smoothstep(.52, .74, cl);
+    c = mix(c, vec3(.97) * (.82 + .25 * cl), cov * smoothstep(.0, .1, rd.z) * .95);
+  }
+  return c;
+}
+
+// Running-bond bricks on walls, flagstones on top. Mortar lines, per-stone tint, a little bevel.
+vec3 stone(vec3 p, vec3 n, float t) {
+  vec2 uv; float bw, bh;
+  if (abs(n.z) > .5) { uv = p.xy; bw = 1.; bh = 1.; }
+  else { uv = vec2(abs(n.x) > .5 ? p.y : p.x, p.z); bw = 1.; bh = .5; }
+  float row = floor(uv.y / bh);
+  uv.x += mod(row, 2.) * bw * .5;
+  vec2 id = vec2(floor(uv.x / bw), row);
+  vec2 f = vec2(fract(uv.x / bw) * bw, fract(uv.y / bh) * bh);
+  float e = min(min(f.x, bw - f.x), min(f.y, bh - f.y));
+  float fade = clamp(1.6 - t / 70., 0., 1.);             // keep far mortar from shimmering
+  float mortar = (1. - smoothstep(.025, .045, e)) * fade;
+  float bevel = mix(1., smoothstep(.04, .11, e) * .14 + .86, fade);
+  vec3 base = vec3(.70, .66, .60) * (.84 + .24 * hash(id + 17.)) * (.94 + .12 * vnoise(uv * 11.));
+  return mix(base * bevel, vec3(.40, .38, .35), mortar);
+}
+vec3 voussoirs(vec3 p, float t) {                        // arch underside: wedge stones around the curve
+  float u = clamp((p.x - uGate.x) / uGate.y, -1., 1.), ang = acos(u) * uGate.y;
+  return stone(vec3(p.y, 0., ang), vec3(0, 1, 0), t);
+}
+
+float shadow(vec3 p) {
+  float t = .06;
+  for (int i = 0; i < 40; i++) {
+    vec3 q = p + uSun * t;
+    if (q.z > MAXH_) return 1.;
+    ivec2 bc = ivec2(floor(q.xy / 8.));
+    float bm = (bc.x >= 0 && bc.y >= 0 && bc.x < int(N_) / 8 && bc.y < int(N_) / 8) ? texelFetch(tMax, bc, 0).r : WATER_;
+    if (q.z > bm) {                                      // sun rays only climb: above this block's max, nothing here can block
+      vec2 bmin = vec2(bc) * 8., bmax = bmin + 8.;
+      vec2 dist = mix(q.xy - bmin, bmax - q.xy, step(0., uSun.xy)) / max(abs(uSun.xy), vec2(1e-5));
+      t += min(dist.x, dist.y) + .02;
+    } else {
+      if (solid(q) >= 0) return 0.;
+      t += .06 + t * .1;
+    }
+    if (t > 90.) break;
+  }
+  return 1.;
+}
+
+void main() {
+  vec2 ndc = gl_FragCoord.xy / uRes * 2. - 1.;
+  vec3 rd = normalize(uFwd + uRight * ndc.x * uTanH + uUp * ndc.y * uTanH * uRes.y / uRes.x);
+  vec3 ro = uPos;
+  float t = .05, tp = .05; int hit = -1;
+  for (int i = 0; i < 1000; i++) {
+    vec3 p = ro + rd * t;
+    if (t > MAXD_ || (p.z > MAXH_ && rd.z >= 0.)) break;
+    int m = solid(p);
+    if (m >= 0) { hit = m; break; }
+    tp = t;
+    float st = .015 + t * .0065;
+    // empty-space skipping with an 8x8-cell max-height grid
+    ivec2 bc = ivec2(floor(p.xy / 8.));
+    float bm = (bc.x >= 0 && bc.y >= 0 && bc.x < int(N_) / 8 && bc.y < int(N_) / 8) ? texelFetch(tMax, bc, 0).r : WATER_;
+    if (p.z > bm + .05) {
+      vec2 bmin = vec2(bc) * 8., bmax = bmin + 8.;
+      vec2 dist = mix(p.xy - bmin, bmax - p.xy, step(0., rd.xy)) / max(abs(rd.xy), vec2(1e-5));
+      float vert = rd.z < 0. ? (p.z - bm) / -rd.z : 1e9;
+      st = max(st, min(min(dist.x, dist.y) + .02, vert));
+    }
+    t += st;
+  }
+  vec3 col;
+  if (hit < 0) { col = sky(rd); o = vec4(col, 1.); return; }
+  for (int i = 0; i < 8; i++) { float mt = (t + tp) * .5; if (solid(ro + rd * mt) >= 0) t = mt; else tp = mt; }
+  vec3 b = ro + rd * t, a = ro + rd * tp;
+  hit = solid(b); int k = gK; vec4 tr = gTree;
+
+  // surface normal
+  vec3 n;
+  if (k == 0) {
+    vec2 e = vec2(.25, 0.);
+    n = normalize(vec3(groundAt(b.xy - e.xy) - groundAt(b.xy + e.xy), groundAt(b.xy - e.yx) - groundAt(b.xy + e.yx), .5));
+  } else if (k == 8) n = vec3(0, 0, 1);
+  else if (k == 4) n = normalize(vec3(b.xy - tr.xy, 0.));
+  else if (k == 5) n = normalize(vec3(normalize(b.xy - tr.xy + 1e-4), .65));
+  else if (k == 6) n = normalize(vec3(b.xy - tr.xy, (b.z - (tr.z + tr.w * .72)) / 1.2));
+  else if (k == 7) n = normalize(vec3(b.xy - tr.xy, b.z - tr.z + .2));
+  else if (k == 3 && b.z - archUnder(b.xy) < .06 && a.z < b.z + .5) {
+    // arch underside: exact normal from the curve z = spring + rise * sqrt(1 - u^2)
+    float u = clamp((b.x - uGate.x) / uGate.y, -.995, .995);
+    float dzdx = -uGate.w * u / (sqrt(1. - u * u) * uGate.y);
+    n = normalize(vec3(dzdx, 0., -1.));
+    k = 9;                                                  // marks: use voussoir texture
+  } else {
+    if (solid(vec3(b.xy, a.z)) < 0) n = vec3(0, 0, a.z > b.z ? 1. : -1.);
+    else if (floor(a.x) != floor(b.x) && solid(vec3(a.x, b.y, b.z)) < 0) n = vec3(-sign(rd.x), 0, 0);
+    else n = vec3(0, -sign(rd.y), 0);
+  }
+
+  // albedo
+  vec3 alb;
+  float pn = vnoise(b.xy * 3.1 + b.z * 1.7) * .6 + vnoise(b.xy * 9.3 - b.z * 2.3) * .4;   // smooth grain, no squares
+  if (hit == 4) alb = k == 9 ? voussoirs(b, t) : stone(b, n, t);
+  else if (hit == 0) alb = vec3(.25, .60, .17) * (.8 + .35 * vnoise(b.xy / 4.)) * (.9 + .2 * pn);
+  else if (hit == 1) alb = vec3(.50, .48, .44) * (.85 + .3 * pn);
+  else if (hit == 2) alb = vec3(.80, .70, .45) * (.92 + .16 * pn);
+  else if (hit == 5) alb = vec3(.52, .39, .25) * (.88 + .24 * pn);
+  else if (hit == 6) alb = vec3(.36, .24, .15) * (.75 + .4 * vnoise(vec2(atan(b.y - tr.y, b.x - tr.x) * 6., b.z * 1.5)));
+  else if (hit == 7) alb = vec3(.10, .32, .16) * (.7 + .6 * vnoise(b.xy * 4.3 + b.z * 3.1));
+  else if (hit == 8) alb = vec3(.20, .46, .14) * (.7 + .6 * vnoise(b.xy * 3.3 + b.z * 2.7));
+  else if (hit == 9) alb = vec3(.18, .42, .15) * (.8 + .4 * pn);
+  else alb = vec3(.5);
+
+  float sh = t < 140. ? shadow(a + n * .03) : 1.;                       // start outside the surface, not inside it
+  float lam = max(dot(n, uSun), 0.);
+  vec3 amb = vec3(.55, .64, .82) * (.48 + .14 * n.z);
+  if (hit == 3) {                                        // water: sky reflection + fresnel + sun glint
+    vec3 wn = normalize(vec3(sin(b.x * 1.7 + uTime * 1.5) * .05 + sin(b.y * 2.3 - uTime) * .04,
+                             sin(b.y * 1.3 - uTime * 1.1) * .05 + sin(b.x * 2.9 + uTime * .7) * .03, 1.));
+    vec3 rf = reflect(rd, wn);
+    float fr = .15 + .85 * pow(1. - max(dot(-rd, wn), 0.), 4.);
+    col = mix(vec3(.07, .20, .30), sky(rf), fr) * (.6 + .4 * sh) + vec3(1., .9, .7) * pow(max(dot(rf, uSun), 0.), 200.) * 2. * sh;
+  } else col = alb * (amb + vec3(1., .95, .84) * 1.05 * lam * sh);
+
+  float f = t < 45. ? 0. : 1. - exp(-(t - 45.) / 120.);
+  col = mix(col, vec3(.62, .73, .90), clamp(f, 0., 1.));
+  o = vec4(col, 1.);
+}`;
+
+const POST_FS = `#version 300 es
+precision highp float;
+uniform sampler2D tScene, tFont;
+uniform vec2 uRes, uCell;
+uniform float uGlyph;
+out vec4 o;
+void main() {
+  vec2 fc = gl_FragCoord.xy;
+  vec3 c = texture(tScene, fc / uRes).rgb;
+  if (uGlyph > 0.) {                                     // ASCII overlay: one glyph per cell, chosen by the cell's brightness
+    vec2 cell = floor(fc / uCell);
+    vec3 cs = texture(tScene, (cell + .5) * uCell / uRes).rgb;
+    float gi = floor(clamp(dot(cs, vec3(.3, .59, .11)), 0., .999) * 10.);
+    vec2 l = fract(fc / uCell); l.y = 1. - l.y;
+    float mask = texture(tFont, vec2((gi + l.x) / 10., l.y)).r;
+    c *= 1. + mask * uGlyph;
+  }
+  o = vec4(c, 1.);
+}`;
+
+function glProgram(fs) {
+  const mk = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'a'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const nm = gl.getActiveUniform(p, i).name; u[nm] = gl.getUniformLocation(p, nm); }
+  return { p, u };
+}
+function glTex(w, h, ifmt, fmt, type, data, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, data);
+  const f = filter || gl.NEAREST;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function glSetup() {
+  const scene = glProgram(SCENE_FS), post = glProgram(POST_FS);
+  // world data
+  const cell = new Float32Array(N * N * 4);
+  for (let i = 0; i < N * N; i++) {
+    cell[i * 4] = kind[i]; cell[i * 4 + 1] = mat[i];
+    cell[i * 4 + 2] = kind[i] === 2 ? gRoof[i] : sH[i]; cell[i * 4 + 3] = gFloor[i];
+  }
+  const ta = new Float32Array(TN * TN * 4), tb = new Float32Array(TN * TN * 4);
+  for (let b = 0; b < TN * TN; b++) { ta.set([tX[b], tY[b], tG[b], tH[b]], b * 4); tb.set([tType[b], tR[b], 0, 0], b * 4); }
+  const M = N / 8, mx = new Float32Array(M * M).fill(WATER);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const j = (y >> 3) * M + (x >> 3); mx[j] = Math.max(mx[j], topH(y * N + x));
+  }
+  for (let b = 0; b < TN * TN; b++) if (tType[b]) {               // trees: generous bound so canopies are never skipped
+    const top = tG[b] + tH[b] + tR[b] * 1.6 + 0.5, r = tR[b] + 1;
+    for (let y = Math.floor(tY[b] - r); y <= tY[b] + r; y++) for (let x = Math.floor(tX[b] - r); x <= tX[b] + r; x++) {
+      if (x < 0 || y < 0 || x >= N || y >= N) continue;
+      const j = (y >> 3) * M + (x >> 3); mx[j] = Math.max(mx[j], top);
+    }
+  }
+  const tex = {
+    tGround: glTex(N, N, gl.R32F, gl.RED, gl.FLOAT, ground),
+    tCell: glTex(N, N, gl.RGBA32F, gl.RGBA, gl.FLOAT, cell),
+    tTreeA: glTex(TN, TN, gl.RGBA32F, gl.RGBA, gl.FLOAT, ta),
+    tTreeB: glTex(TN, TN, gl.RGBA32F, gl.RGBA, gl.FLOAT, tb),
+    tMax: glTex(M, M, gl.R32F, gl.RED, gl.FLOAT, mx),
+  };
+  const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  GLR = { scene, post, tex, fbo: gl.createFramebuffer(), sceneTex: null, w: 0, h: 0, font: null, fontKey: '' };
+}
+function glFont(cwPx, chPx) {                    // ASCII ramp atlas, rebuilt when the cell size changes
+  const key = cwPx + 'x' + chPx;
+  if (GLR.fontKey === key) return;
+  const RAMP = ' .:-=+*#%@', c = document.createElement('canvas'); c.width = cwPx * 10; c.height = chPx;
+  const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height);
+  x.fillStyle = '#fff'; x.textBaseline = 'top'; x.font = Math.max(4, Math.round(FS * dprNow() * RS)) + 'px "Cascadia Mono", Consolas, Menlo, monospace';
+  for (let i = 0; i < 10; i++) x.fillText(RAMP[i], i * cwPx, 0);
+  if (GLR.font) gl.deleteTexture(GLR.font);
+  GLR.font = glTex(c.width, c.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c, gl.LINEAR);
+  GLR.fontKey = key;
+}
+const dprNow = () => 1;   // GL renders in CSS pixels; Retina at full density is 4x the work for little visible gain
+function glResize() {
+  const w = Math.max(1, Math.round(innerWidth * dprNow() * RS)), h = Math.max(1, Math.round(innerHeight * dprNow() * RS));
+  if (gcv.width !== w || gcv.height !== h) { gcv.width = w; gcv.height = h; }
+  if (GLR.w !== w || GLR.h !== h) {
+    if (GLR.sceneTex) gl.deleteTexture(GLR.sceneTex);
+    GLR.sceneTex = glTex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, GLR.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, GLR.sceneTex, 0);
+    GLR.w = w; GLR.h = h;
+  }
+}
+function adaptRS(dt) {
+  if (!autoRS) return;
+  frameMsAvg += (dt * 1000 - frameMsAvg) * 0.05;
+  if (frameMsAvg > 19 && RS > 0.4) { RS = Math.max(0.4, RS - 0.05); frameMsAvg = 16; }
+  else if (frameMsAvg < 14.5 && RS < 1) { RS = Math.min(1, RS + 0.05); frameMsAvg = 16; }
+}
+function renderGL() {
+  glResize();
+  const { scene, post, tex } = GLR, w = GLR.w, h = GLR.h;
+  const cp = Math.cos(pitch), fwd = [Math.cos(yaw) * cp, Math.sin(yaw) * cp, Math.sin(pitch)];
+  const right = [-Math.sin(yaw), Math.cos(yaw), 0];
+  const up = [fwd[1] * right[2] - fwd[2] * right[1], fwd[2] * right[0] - fwd[0] * right[2], fwd[0] * right[1] - fwd[1] * right[0]];
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, GLR.fbo); gl.viewport(0, 0, w, h);
+  gl.useProgram(scene.p);
+  let unit = 0;
+  for (const name in tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex[name]); gl.uniform1i(scene.u[name], unit++); }
+  gl.uniform3f(scene.u.uPos, px, py, pz); gl.uniform3fv(scene.u.uFwd, fwd); gl.uniform3fv(scene.u.uRight, right); gl.uniform3fv(scene.u.uUp, up);
+  gl.uniform3f(scene.u.uSun, SX, SY, SZ); gl.uniform2f(scene.u.uRes, w, h);
+  gl.uniform1f(scene.u.uTanH, TANH); gl.uniform1f(scene.u.uTime, T);
+  const g = gates[0]; gl.uniform4f(scene.u.uGate, g.c, g.hw, g.spring, g.rise);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h);
+  gl.useProgram(post.p);
+  const cwPx = Math.max(2, Math.round(cw * dprNow() * RS)), chPx = Math.max(3, Math.round(chh * dprNow() * RS));
+  glFont(cwPx, chPx);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, GLR.sceneTex); gl.uniform1i(post.u.tScene, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, GLR.font); gl.uniform1i(post.u.tFont, 1);
+  gl.uniform2f(post.u.uRes, w, h); gl.uniform2f(post.u.uCell, cwPx, chPx); gl.uniform1f(post.u.uGlyph, GLYPH_MODES[glyphMode]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+let glError = '';
+if (gl) { try { glSetup(); } catch (e) { glError = String(e.message || e); console.error(e); gl = null; GLR = null; } }
+const useGL = !!GLR;
+if (!useGL) gcv.style.display = 'none';
+
+// --- screen buffers ---------------------------------------------------------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha: useGL });   // HUD layer over the GL canvas
+let FS = 12, cw, chh, cols, rows, och, oR, oG, oB, fineReady = false;
+const FONT = () => FS + 'px "Cascadia Mono", Consolas, Menlo, monospace';
+function resize() {
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  cv.width = innerWidth * dpr; cv.height = innerHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = FONT(); cw = Math.ceil(ctx.measureText('M').width); chh = Math.ceil(FS * 1.2);  // whole pixels: no seams between cells
+  cols = Math.floor(innerWidth / cw); rows = Math.floor(innerHeight / chh);
+  const n = cols * rows;
+  och = new Uint8Array(n); oR = new Uint8ClampedArray(n); oG = new Uint8ClampedArray(n); oB = new Uint8ClampedArray(n);
+  if (fineReady) allocFine();
+}
+addEventListener('resize', resize); resize();
+
+const CHS = []; for (let i = 0; i < 128; i++) CHS.push(String.fromCharCode(i));
+const R = s => Array.from(s, c => c.charCodeAt(0));
+const GRASS = R(".,:;+*%#"), ROCK = R(".:-=+*#%@"), SAND = R(".,:-=+"), DIRT = R(".,:-=+*"),
+      FLAG = R("-=+#"), BRICK = R("=+#H%"), BARK = R(":!|I"), NEEDLE = R(".^*AM#"), LEAF = R(".o*&%@"), CODE = s => s.charCodeAt(0);
+const C_US = CODE('_'), C_BAR = CODE('|'), C_DOT = CODE('.'), C_PLUS = CODE('+'), C_EQ = CODE('='),
+      C_TIL = CODE('~'), C_DASH = CODE('-'), C_COL = CODE(':'), C_SP = 32;
+const pick = (ramp, b) => ramp[b <= 0 ? 0 : b >= 1 ? ramp.length - 1 : (b * ramp.length) | 0];
+const frac = v => v - Math.floor(v);
+const FOG = [150, 178, 222], FOG_START = 45;   // blue haze, only past FOG_START
+
+// --- player ------------------------------------------------------------------
+let px = C + 0.5, py = C + 45, fz = 0, vz = 0, yaw = -Math.PI / 2, pitch = 0.05, grounded = false, standOn = '';
+let pz = 0, T = 0;
+let SG = 0, SC = 0, standKind = 0;  // surfaceAt outputs: ground height, ceiling
+function surfaceAt(x, y, feet) {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  if (ix < 1 || iy < 1 || ix >= N - 1 || iy >= N - 1) { SG = 1e9; SC = 1e9; return; }
+  const i = iy * N + ix, k = kind[i];
+  SC = 1e9; standKind = k;
+  if (k === 1) SG = sH[i];
+  else if (k === 2) {
+    if (feet >= gRoof[i] - STEP) { SG = gRoof[i]; standKind = 3; }
+    else { SG = gFloor[i]; SC = archUnder(gates[gid[i]], x, y); }
+  } else {
+    SG = bilerp(x, y);
+    if (SG < WATER - 1.2) SG = 1e9;            // deep water blocks
+    const b = (iy / TB | 0) * TN + (ix / TB | 0), t = tType[b];
+    if (t) {
+      const r = Math.hypot(x - tX[b], y - tY[b]);
+      if (t === 3 && r < tR[b]) SG = Math.max(SG, tG[b] + tH[b]);       // bushes: something to hop onto
+      else if (t !== 3 && r < 0.45) SG = 1e9;                            // trunks block
+      else if (t === 2 && r < tR[b] && feet < tG[b] + tH[b] * 0.45) SC = tG[b] + tH[b] * 0.45;
+      if (t !== 3 && r < 0.45) standKind = 0;
+    }
+  }
+}
+function bilerp(x, y) {
+  let fx = x - 0.5, fy = y - 0.5;
+  let x0 = Math.floor(fx), y0 = Math.floor(fy); const tx = fx - x0, ty = fy - y0;
+  x0 = Math.max(0, Math.min(N - 2, x0)); y0 = Math.max(0, Math.min(N - 2, y0));
+  const i = y0 * N + x0;
+  const a = ground[i], b = ground[i + 1], c = ground[i + N], d = ground[i + N + 1];
+  return a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
+}
+function canStand(x, y) {
+  surfaceAt(x, y, fz);
+  return SG - fz <= STEP && SC - Math.max(SG, fz) >= HEIGHT;
+}
+surfaceAt(px, py, 99); fz = SG;
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyG') glyphMode = (glyphMode + 1) % GLYPH_MODES.length;
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') autoRS = false;
+  if (e.code === 'BracketLeft') RS = Math.max(0.35, +(RS - 0.15).toFixed(2));
+  if (e.code === 'BracketRight') RS = Math.min(1, +(RS + 0.15).toFixed(2));
+  if (e.code === 'Equal' || e.code === 'Minus') { FS = Math.max(7, Math.min(24, FS + (e.code === 'Equal' ? -1 : 1))); resize(); }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+cv.addEventListener('click', () => cv.requestPointerLock && cv.requestPointerLock());
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== cv) return;
+  yaw += e.movementX * 0.0025;
+  pitch = Math.max(-0.9, Math.min(0.9, pitch - e.movementY * 0.0022));
+});
+
+function update(dt) {
+  if (keys.ArrowLeft) yaw -= 1.8 * dt;
+  if (keys.ArrowRight) yaw += 1.8 * dt;
+  if (keys.ArrowUp) pitch = Math.min(0.9, pitch + dt);
+  if (keys.ArrowDown) pitch = Math.max(-0.9, pitch - dt);
+  const fx = Math.cos(yaw), fy = Math.sin(yaw), rx = -fy, ry = fx;
+  let mx = 0, my = 0;
+  if (keys.KeyW) { mx += fx; my += fy; } if (keys.KeyS) { mx -= fx; my -= fy; }
+  if (keys.KeyD) { mx += rx; my += ry; } if (keys.KeyA) { mx -= rx; my -= ry; }
+  const l = Math.hypot(mx, my);
+  if (l > 0) {
+    const sp = (keys.ShiftLeft || keys.ShiftRight ? 9 : 4.5) * dt / l;
+    const nx = px + mx * sp, ny = py + my * sp, rad = 0.25;
+    if (canStand(nx + Math.sign(mx) * rad, py)) px = nx;
+    if (canStand(px, ny + Math.sign(my) * rad)) py = ny;
+  }
+  surfaceAt(px, py, fz);
+  if (grounded && keys.Space) { vz = 7.5; grounded = false; }
+  vz -= 22 * dt; fz += vz * dt;
+  if (fz <= SG) { fz = SG; vz = 0; grounded = true; } else grounded = fz - SG < 0.05;
+  if (fz + HEIGHT > SC) { fz = SC - HEIGHT; vz = Math.min(0, vz); }
+  standOn = standKind === 3 ? 'gate roof' : standKind === 2 ? 'gate floor (under arch)' : standKind === 1 ? 'stone' : 'ground';
+  pz = fz + EYE;
+}
+
+// --- renderer ----------------------------------------------------------------
+// Column state shared with carve()/shadeRow() to keep the inner loop allocation-free.
+let sp = new Int16Array(256), tmp = new Int16Array(256), nsp = 0;
+let hor = 0, sc = 0, cC = 0, cD = 0, cWX = 0, cWY = 0, cM = 0, cL = 0, cH = 0, cU = 0, cR = 0,
+    cThr = 0, cThrU = 0, cSL = 0, cFA = 0, cMode = 0, JX = 0.5, JY = 0;
+
+function put(idx, ch, r, g, b) {
+  const f = cD < FOG_START ? 0 : Math.min(1, Math.pow((cD - FOG_START) / (MAXD - FOG_START), 1.25));
+  och[idx] = ch;
+  oR[idx] = r + (FOG[0] - r) * f; oG[idx] = g + (FOG[1] - g) * f; oB[idx] = b + (FOG[2] - b) * f;
+}
+
+function shadeRow(r) {
+  const idx = r * cols + cC, z = pz - (r + 0.5 - hor) * cD / sc;
+  let face;
+  if (cMode === 0) face = cH - z < cThr ? 0 : 1;
+  else face = (pz < cU && z - cU < cThrU) ? 2 : (cR - z < cThr ? 0 : 1);
+  const wx = cWX, wy = cWY, m = cM;
+  if (face === 0) {
+    const n = hash(Math.floor(wx * 3), Math.floor(wy * 3)), L = cL, b = L * (0.75 + 0.5 * n);
+    switch (m) {
+      case 0: { const v = 0.85 + 0.3 * hash(Math.floor(wx / 3), Math.floor(wy / 3)); put(idx, pick(GRASS, b), 62 * v * (0.25 + L), 168 * v * (0.25 + L), 48 * v * (0.25 + L)); break; }
+      case 1: put(idx, pick(ROCK, b), 130 * (0.3 + L), 124 * (0.3 + L), 112 * (0.3 + L)); break;
+      case 2: put(idx, pick(SAND, b), 214 * (0.3 + L), 186 * (0.3 + L), 118 * (0.3 + L)); break;
+      case 3: {
+        const w = 0.5 + 0.5 * Math.sin(wx * 1.7 + T * 1.5) * Math.sin(wy * 1.3 - T * 1.1);
+        put(idx, w > 0.72 ? C_TIL : w > 0.4 ? C_DASH : C_DOT, 45 + 45 * w * L, 105 + 55 * w * L, 175 + 60 * w * L); break;
+      }
+      case 4: {
+        const fx = frac(wx), fy = frac(wy), mort = fx < 0.08 || fy < 0.08;
+        put(idx, mort ? (fx < 0.08 && fy < 0.08 ? C_PLUS : C_DOT) : pick(FLAG, b),
+            150 * (0.3 + L), 144 * (0.3 + L), 132 * (0.3 + L)); break;
+      }
+      case 6: put(idx, pick(BARK, b), 95 * (0.3 + L), 66 * (0.3 + L), 40 * (0.3 + L)); break;
+      case 7: put(idx, pick(NEEDLE, b), 30 * (0.25 + L), 95 * (0.25 + L), 45 * (0.25 + L)); break;
+      case 8: put(idx, pick(LEAF, b), 55 * (0.25 + L), 130 * (0.25 + L), 40 * (0.25 + L)); break;
+      case 9: put(idx, pick(LEAF, b), 50 * (0.25 + L), 120 * (0.25 + L), 42 * (0.25 + L)); break;
+      default: put(idx, pick(DIRT, b), 150 * (0.3 + L), 108 * (0.3 + L), 66 * (0.3 + L));
+    }
+  } else if (face === 1) {
+    const L = cSL;
+    if (m === 4) {                                    // brick face
+      const u = cFA === 0 ? wy : wx, row = Math.floor(z * 2.5), bu = u * 1.2 + (row & 1) * 0.5;
+      const mh = frac(z * 2.5) < 0.18, mv = frac(bu) < 0.1;
+      const n = hash(Math.floor(bu), row);
+      put(idx, mh ? C_US : mv ? C_BAR : pick(BRICK, L * (0.7 + 0.5 * n)),
+          165 * (0.25 + L), 152 * (0.25 + L), 135 * (0.25 + L));
+    } else if (m === 3) {
+      put(idx, C_TIL, 45, 95, 165);
+    } else if (m === 6) {                             // trunk: vertical bark
+      const n = hash(Math.floor((wx + wy) * 6), Math.floor(z * 2));
+      put(idx, n > 0.5 ? C_BAR : CODE('!'), 90 * (0.3 + L), 60 * (0.3 + L), 36 * (0.3 + L));
+    } else if (m >= 7) {                              // canopy sides: tiers of foliage
+      const n = hash(Math.floor((wx + wy) * 3), Math.floor(z * 2.5)), tier = frac(z * 0.7) < 0.2 ? 0.65 : 1;
+      const base = m === 7 ? [30, 95, 45] : [55, 130, 40], v = L * tier * (0.75 + 0.5 * n);
+      put(idx, pick(m === 7 ? NEEDLE : LEAF, v), base[0] * (0.25 + v), base[1] * (0.25 + v), base[2] * (0.25 + v));
+    } else {                                          // natural cliff face
+      const n = hash(Math.floor((cFA === 0 ? wy : wx) * 3), Math.floor(z * 3));
+      put(idx, pick(ROCK, L * (0.6 + 0.6 * n)), 120 * (0.25 + L), 112 * (0.25 + L), 100 * (0.25 + L));
+    }
+  } else if (m >= 7) {                                // canopy underside: dark, dappled
+    const n = hash(Math.floor(wx * 4), Math.floor(wy * 4));
+    put(idx, n > 0.6 ? CODE('%') : CODE('#'), m === 7 ? 18 : 30, m === 7 ? 55 : 70, m === 7 ? 28 : 26);
+  } else {                                            // arch underside (soffit)
+    const v = frac(wx * 1.4) < 0.14;
+    put(idx, v ? C_BAR : C_EQ, 95, 88, 82);
+  }
+}
+
+// Fill rows [top,bot) that are still open in this column, then remove them from the spans.
+function carve(top, bot) {
+  const s = Math.max(0, Math.ceil(top - 0.5)), e = Math.min(rows, Math.ceil(bot - 0.5));
+  if (e <= s) return;
+  let m = 0;
+  for (let j = 0; j < nsp; j++) {
+    const a = sp[2 * j], b = sp[2 * j + 1];
+    if (b <= s || a >= e) { tmp[2 * m] = a; tmp[2 * m + 1] = b; m++; continue; }
+    const lo = Math.max(a, s), hi = Math.min(b, e);
+    for (let r = lo; r < hi; r++) shadeRow(r);
+    if (lo > a) { tmp[2 * m] = a; tmp[2 * m + 1] = lo; m++; }
+    if (hi < b) { tmp[2 * m] = hi; tmp[2 * m + 1] = b; m++; }
+  }
+  const t = sp; sp = tmp; tmp = t; nsp = m;
+}
+
+const SUN_AZ = Math.atan2(SY, SX), SUN_EL = Math.asin(SZ);
+function sky(c, rx, ry) {
+  const az = Math.atan2(ry, rx);
+  for (let j = 0; j < nsp; j++) for (let r = sp[2 * j]; r < sp[2 * j + 1]; r++) {
+    const idx = r * cols + c, e = (hor - (r + 0.5)) / sc;
+    if (e < 0) { och[idx] = C_DOT; oR[idx] = FOG[0]; oG[idx] = FOG[1]; oB[idx] = FOG[2]; continue; }
+    const t = Math.min(1, e * 1.6), el = Math.atan(e);
+    let da = az - SUN_AZ; da -= Math.round(da / (2 * Math.PI)) * 2 * Math.PI;
+    const sd = Math.hypot(da * Math.cos(el), el - SUN_EL);
+    let rr = FOG[0] + (52 - FOG[0]) * t, gg = FOG[1] + (104 - FOG[1]) * t, bb = FOG[2] + (205 - FOG[2]) * t;
+    let ch = e < 0.08 ? C_DASH : e < 0.35 ? C_COL : C_DOT;
+    const cl = vnoise(az * 5 + T * 0.03, e * 9) * 0.7 + vnoise(az * 13, e * 25) * 0.3;
+    if (cl > 0.56 && e > 0.03) {                     // chunky clouds: dense core, speckled edge
+      const core = (cl - 0.56) / 0.2, speck = hash(r * 7 + 1, c * 3 + ((T * 2) | 0));
+      if (core > 0.5 || speck < core * 1.6) { ch = core > 0.8 ? CODE('@') : core > 0.5 ? CODE('#') : C_COL; const w = Math.min(255, 200 + core * 60); rr = w; gg = w; bb = Math.min(255, w + 8); }
+    }
+    if (sd < 0.035) { ch = CODE('@'); rr = 255; gg = 245; bb = 200; }
+    else if (sd < 0.07) { ch = CODE('O'); rr = 255; gg = 225; bb = 150; }
+    else if (sd < 0.16) { ch = CODE('*'); const k = 1 - sd / 0.16; rr += (255 - rr) * k; gg += (220 - gg) * k; bb += (150 - bb) * k; }
+    och[idx] = ch; oR[idx] = rr; oG[idx] = gg; oB[idx] = bb;
+  }
+}
+
+function render() {
+  sc = (cols / 2) / TANH * (cw / chh);
+  hor = rows / 2 + pitch * rows + JY;
+  const fx = Math.cos(yaw), fy = Math.sin(yaw), plx = -fy * TANH, ply = fx * TANH;
+  for (let c = 0; c < cols; c++) {
+    const k = 2 * (c + JX) / cols - 1, rx = fx + plx * k, ry = fy + ply * k;
+    cC = c; nsp = 1; sp[0] = 0; sp[1] = rows;
+    let d = 0.12, dp = 0.12, pix = Math.floor(px), piy = Math.floor(py);
+    while (d < MAXD && nsp > 0) {
+      if (sp[2 * nsp - 1] <= hor + (pz - MAXH) * sc / d) break;  // nothing left below the tallest possible thing
+      const wx = px + rx * d, wy = py + ry * d, ix = Math.floor(wx), iy = Math.floor(wy);
+      const iD = sc / d, iP = sc / dp;
+      cD = d; cWX = wx; cWY = wy;
+      const xf = ix !== pix, yf = iy !== piy;
+      cFA = xf && yf ? (Math.abs(rx) > Math.abs(ry) ? 0 : 1) : xf ? 0 : 1;
+      const nx = cFA === 0 ? -Math.sign(rx) : 0, ny = cFA === 1 ? -Math.sign(ry) : 0;
+      cSL = 0.22 + 0.78 * Math.max(0, nx * SX + ny * SY) / SH_ * 0.9;
+      const near = (d - dp) / dp * 1.5;
+
+      let k2 = 0, i = 0, tt = 0, tb = 0, tdx = 0, tdy = 0, tr = 0, tLt = 0, tLs = 0;
+      if (ix < 0 || iy < 0 || ix >= N || iy >= N) { cH = WATER; cM = 3; cL = 0.8; }
+      else {
+        i = iy * N + ix; k2 = kind[i];
+        if (k2 === 0) {
+          cH = bilerp(wx, wy); cM = mat[i]; cL = light[i]; if (cH < WATER) { cH = WATER; cM = 3; }
+          tb = (iy / TB | 0) * TN + (ix / TB | 0); tt = tType[tb];
+          if (tt) {
+            tdx = wx - tX[tb]; tdy = wy - tY[tb]; tr = Math.hypot(tdx, tdy) + 1e-6;
+            const shade = light[i] > 0.45 ? 1 : 0.55, lat = (tdx * SX + tdy * SY) / tr;
+            if (tt === 3) {                                       // bush: a dome on the ground slab
+              if (tr < tR[tb]) { cH = Math.max(cH, tG[tb] + tH[tb] * Math.sqrt(1 - (tr / tR[tb]) ** 2)); cM = 9; cL = shade * (0.45 + 0.55 * SZ); cSL = shade * (0.3 + 0.7 * Math.max(0, lat * 0.8 + SZ * 0.3)); }
+              tt = 0;
+            } else {
+              if (tr < 0.32) { cH = tG[tb] + tH[tb] * 0.8; cM = 6; cSL = 0.3 + 0.7 * Math.max(0, lat); cL = 0.4; }
+              if (tr >= tR[tb]) tt = 0;
+              else { tLt = shade * (0.4 + 0.6 * SZ); tLs = shade * (0.22 + 0.78 * Math.max(0, lat * (tr / tR[tb]) + SZ * 0.35)); }
+            }
+          }
+        }
+        else if (k2 === 1) { cH = sH[i]; cM = 4; cL = light[i]; }
+        else { cH = gFloor[i]; cM = 5; cL = 0.22; }
+      }
+      // lower slab (terrain, structure, or gate floor): [-inf, cH]
+      cMode = 0; cThr = Math.max(0.2, Math.abs(pz - cH) * near + 0.05);
+      carve(Math.min(hor + (pz - cH) * iD, hor + (pz - cH) * iP), rows);
+      // upper slab (gate only): [arch underside, roof]
+      if (k2 === 2 && nsp > 0) {
+        cMode = 1; cM = 4; cL = light[i]; cR = gRoof[i]; cU = archUnder(gates[gid[i]], wx, wy);
+        cThr = Math.max(0.2, Math.abs(pz - cR) * near + 0.05);
+        cThrU = Math.max(0.15, Math.abs(cU - pz) * near + 0.05);
+        carve(Math.min(hor + (pz - cR) * iD, hor + (pz - cR) * iP),
+              Math.max(hor + (pz - cU) * iD, hor + (pz - cU) * iP));
+      }
+      // canopy slab (trees): pine = cone, leafy tree = squashed sphere
+      if (tt && nsp > 0) {
+        const g = tG[tb], h = tH[tb], q = tr / tR[tb];
+        if (tt === 1) { cU = g + h * 0.28 + q * h * 0.08; cR = g + h * (1 - 0.72 * q); cM = 7; }
+        else { const v = Math.sqrt(1 - q * q) * tR[tb] * 1.25, zc = g + h * 0.72; cU = zc - v * 0.75; cR = zc + v; cM = 8; }
+        cMode = 1; cL = tLt; cSL = tLs;
+        cThr = Math.max(0.25, Math.abs(pz - cR) * near + 0.05);
+        cThrU = Math.max(0.2, Math.abs(cU - pz) * near + 0.05);
+        carve(Math.min(hor + (pz - cR) * iD, hor + (pz - cR) * iP),
+              Math.max(hor + (pz - cU) * iD, hor + (pz - cU) * iP));
+      }
+      pix = ix; piy = iy; dp = d; d += 0.02 + d * 0.011;
+    }
+    if (nsp > 0) sky(c, rx, ry);
+  }
+}
+
+// HUD is drawn last, over everything, so it never takes part in the idle effects.
+const hudLines = [];
+function hud(text, row, r, g, b) { hudLines.push([text, row, `rgb(${r},${g},${b})`]); }
+
+// --- idle presentation ---------------------------------------------------------
+// Every cell is filled with its colour, and its glyph is drawn on top in a slightly
+// brighter shade. While moving the glyphs stand out; once the camera rests:
+//  - glyph contrast eases down to a few percent, and glyphs swap to dense characters,
+//  - the view is re-rendered at 2x, then REFINE_MAX x the grid resolution,
+//  - each refined frame jitters its rays inside the pixel and is averaged in,
+//    which anti-aliases edges over MAX_SAMPLES frames.
+// Same glyph treatment moving or idle, so the two look identical: dense characters only a few
+// percent brighter than their cell, which read as solid colour rather than text.
+const MOVE_CONTRAST = 1.08, IDLE_CONTRAST = 1.08, CONTRAST_EASE = 0.4;
+const REFINE_DELAY = 0.15, REFINE_MAX = 4, MAX_SAMPLES = 16;
+// Moving uses the same high-res colour layer as idle (MOVE_SCALE x the grid, starting at
+// REFINE_MAX). The scale adapts to the frame budget, but never drops below 2.
+// Idle just keeps adding jittered samples on top of the last moving frame.
+const MOVE_BUDGET_MS = 16;
+let MOVE_SCALE = REFINE_MAX, moveFrameMs = 0, refining = false;
+function glyphsFromFine(S) {                  // ASCII characters = the fine sample at each cell's centre
+  const fw = cols * S, o = (S >> 1) * fw + (S >> 1);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) och[r * cols + c] = fCh[o + r * S * fw + c * S];
+}
+const DENSE = R("M#@");
+let idleT = 0, lastCam = '', contrast = MOVE_CONTRAST, level = 1, samples = 0;
+let fCh, fR, fG, fB, accR, accG, accB;
+function allocFine() {
+  const n = cols * rows * REFINE_MAX * REFINE_MAX;
+  fCh = new Uint8Array(n); fR = new Uint8ClampedArray(n); fG = new Uint8ClampedArray(n); fB = new Uint8ClampedArray(n);
+  accR = new Float32Array(n); accG = new Float32Array(n); accB = new Float32Array(n);
+  level = 1; samples = 0; lastCam = '';
+}
+allocFine(); fineReady = true;
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+
+function renderFine(S, jx, jy) {
+  const c0 = cols, r0 = rows, keep = [och, oR, oG, oB];
+  cols = c0 * S; rows = r0 * S; och = fCh; oR = fR; oG = fG; oB = fB; JX = jx; JY = jy;
+  render();
+  cols = c0; rows = r0; [och, oR, oG, oB] = keep; JX = 0.5; JY = 0;
+}
+
+function present(dt) {
+  const cam = `${px.toFixed(3)},${py.toFixed(3)},${fz.toFixed(3)},${yaw.toFixed(4)},${pitch.toFixed(4)}`;
+  if (cam !== lastCam) { idleT = 0; lastCam = cam; } else idleT += dt;
+
+  if (idleT < REFINE_DELAY) {                 // moving: ASCII grid over a smoothed higher-res colour layer
+    contrast = MOVE_CONTRAST; refining = false;
+    const t0 = performance.now(), S = MOVE_SCALE;
+    renderFine(S, 0.5, 0);
+    glyphsFromFine(S);
+    const n = cols * rows * S * S;
+    for (let i = 0; i < n; i++) { accR[i] = fR[i]; accG[i] = fG[i]; accB[i] = fB[i]; }
+    level = S; samples = 1;
+    moveFrameMs += (performance.now() - t0 - moveFrameMs) * 0.15;
+    if (moveFrameMs > MOVE_BUDGET_MS && MOVE_SCALE > 2) { MOVE_SCALE--; moveFrameMs = MOVE_BUDGET_MS * 0.7; }
+    else if (moveFrameMs < MOVE_BUDGET_MS * 0.5 && MOVE_SCALE < REFINE_MAX) { MOVE_SCALE++; moveFrameMs = MOVE_BUDGET_MS * 0.7; }
+    return;
+  }
+  contrast += (IDLE_CONTRAST - contrast) * Math.min(1, dt / CONTRAST_EASE);
+  if (!refining && level === REFINE_MAX) refining = true;   // keep the moving frame as sample 1
+  if (!refining) {
+    refining = true; level = REFINE_MAX; samples = 0;
+    const n = cols * rows * level * level;
+    accR.fill(0, 0, n); accG.fill(0, 0, n); accB.fill(0, 0, n);
+  }
+  if (samples < MAX_SAMPLES) {
+    const jx = samples === 0 ? 0.5 : halton(samples + 1, 2), jy = samples === 0 ? 0 : halton(samples + 1, 3) - 0.5;
+    renderFine(level, jx, jy);
+    const n = cols * rows * level * level;
+    for (let i = 0; i < n; i++) { accR[i] += fR[i]; accG[i] += fG[i]; accB[i] += fB[i]; }
+    samples++;
+  }
+}
+
+// Bucket glyphs by quantized colour so fillStyle changes ~a few hundred times, not per glyph.
+const base = document.createElement('canvas'), bctx = base.getContext('2d');
+let baseImg = null;
+const counts = new Int32Array(4096), order = [];
+let gR = new Uint8ClampedArray(0), gG = gR, gB = gR;
+function draw() {
+  const n = cols * rows, S = level, bw = cols * S, bh = rows * S;
+  ctx.fillStyle = '#05070a'; ctx.fillRect(0, 0, innerWidth, innerHeight);
+  if (gR.length !== n) { gR = new Uint8ClampedArray(n); gG = new Uint8ClampedArray(n); gB = new Uint8ClampedArray(n); }
+
+  // base layer: one pixel per cell (moving) or per refined sample (idle), hard edges
+  if (base.width !== bw || base.height !== bh) { base.width = bw; base.height = bh; baseImg = bctx.createImageData(bw, bh); }
+  const d = baseImg.data;
+  if (S === 1) {
+    for (let i = 0, j = 0; i < n; i++, j += 4) { d[j] = oR[i]; d[j + 1] = oG[i]; d[j + 2] = oB[i]; d[j + 3] = 255; }
+    gR.set(oR); gG.set(oG); gB.set(oB);
+  } else {
+    const inv = 1 / samples;
+    for (let i = 0, j = 0; i < bw * bh; i++, j += 4) { d[j] = accR[i] * inv; d[j + 1] = accG[i] * inv; d[j + 2] = accB[i] * inv; d[j + 3] = 255; }
+    // glyph colour per cell = average of the refined pixels under it, so glyphs stay in register
+    const inv2 = inv / (S * S);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      let sr = 0, sg = 0, sb = 0;
+      for (let y = 0; y < S; y++) { let k = (r * S + y) * bw + c * S; for (let x = 0; x < S; x++, k++) { sr += accR[k]; sg += accG[k]; sb += accB[k]; } }
+      const i = r * cols + c; gR[i] = sr * inv2; gG[i] = sg * inv2; gB[i] = sb * inv2;
+    }
+  }
+  bctx.putImageData(baseImg, 0, 0);
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(base, 0, 0, bw, bh, 0, 0, cols * cw, rows * chh);
+
+  // glyph layer: a touch brighter than the cell; denser characters once idle
+  ctx.font = FONT(); ctx.textBaseline = 'top';
+  const keysArr = new Int16Array(n), dense = true, k0 = contrast, k1 = (contrast - 1) * 10;
+  counts.fill(0);
+  for (let i = 0; i < n; i++) {
+    const r = gR[i] * k0 + k1, g = gG[i] * k0 + k1, b = gB[i] * k0 + k1;
+    const k = (Math.min(255, r) >> 4) << 8 | (Math.min(255, g) >> 4) << 4 | (Math.min(255, b) >> 4);
+    keysArr[i] = k; counts[k]++;
+  }
+  const start = new Int32Array(4097);
+  for (let k = 0; k < 4096; k++) start[k + 1] = start[k] + counts[k];
+  const pos = start.slice(0, 4096); order.length = n;
+  for (let i = 0; i < n; i++) order[pos[keysArr[i]]++] = i;
+  for (let k = 0; k < 4096; k++) {
+    if (start[k] === start[k + 1]) continue;
+    ctx.fillStyle = `rgb(${(k >> 8) * 17},${(k >> 4 & 15) * 17},${(k & 15) * 17})`;
+    for (let j = start[k]; j < start[k + 1]; j++) {
+      const i = order[j];
+      let ch = och[i];
+      if (ch === C_SP) continue;
+      if (dense) { const l = (gR[i] + gG[i] + gB[i]) / 765; ch = DENSE[l < 0.33 ? 0 : l < 0.66 ? 1 : 2]; }
+      ctx.fillText(CHS[ch], (i % cols) * cw, ((i / cols) | 0) * chh);
+    }
+  }
+
+  drawHud();
+}
+function drawHud() {
+  ctx.font = FONT(); ctx.textBaseline = 'top';
+  for (const [text, row, col] of hudLines) {
+    ctx.fillStyle = 'rgba(5,7,10,0.6)'; ctx.fillRect(0, row * chh, Math.min(text.length, cols) * cw, chh);
+    ctx.fillStyle = col; ctx.fillText(text.slice(0, cols), 0, row * chh);
+  }
+  hudLines.length = 0;
+}
+
+let last = performance.now(), fps = 60;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; T += dt;
+  fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
+  update(dt);
+  if (useGL) { adaptRS(dt); renderGL(); } else present(dt);
+  const mode = useGL ? `gpu ${Math.round(RS * 100)}%${autoRS ? ' auto' : ''} glyphs ${['off', 'subtle', 'strong'][glyphMode]}`
+             : refining ? `idle ${level}x ${samples}/${MAX_SAMPLES}` : `moving ${level}x${glError ? ' (no webgl2)' : ''}`;
+  hud(` ASCII GATE  ${fps.toFixed(0)}fps  x${px.toFixed(1)} y${py.toFixed(1)} z${fz.toFixed(1)}  on: ${standOn}  [${mode}] `, 0, 235, 235, 235);
+  hud(` click: mouse look | WASD move | SHIFT run | SPACE jump | arrows look | G glyphs | [ ] render scale `, rows - 1, 170, 170, 170);
+  if (useGL) { ctx.clearRect(0, 0, innerWidth, innerHeight); drawHud(); } else draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

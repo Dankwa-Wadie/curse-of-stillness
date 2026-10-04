@@ -1,0 +1,11 @@
+# Video files (large binaries)
+videos/
+brag-output/
+*.mp4
+*.mp3
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

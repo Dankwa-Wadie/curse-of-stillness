@@ -1,77 +1,127 @@
-# 🏰 ASCII Gate — 3D Procedural World in a Single HTML File
+# 🏰 ASCII Gate: How a 49 KB HTML File Became a Ray-Traced Castle
 
-A self-contained, real-time 3D world rendered entirely out of ASCII/ANSI characters inside a single, zero-dependency HTML file.
+> *"Same castle, same file. It started as a text renderer that tracked open row-spans per screen column so you could see through the gate's arch. It ended as a WebGL2 ray marcher with mortar between every brick, plus a G key that brings the ASCII back."*
 
-No 3D models. No external image textures. No third-party rendering engines. Just pure JavaScript, heightmap raymarching, and the monospace font on your system.
+![ASCII vs Ray-Traced Wipe](images/01_ascii_vs_raytraced_wipe.jpg)
 
----
-
-## 📸 Showcase
-
-| Castle Gate & Fortifications | Mountain Ranges & Cliffs |
-| :---: | :---: |
-| ![Castle Gate](images/castle_gate.png) | ![Mountain Ranges](images/mountain_cliffs.png) |
-
-| Day & Night Lighting | Dynamic Water Reflection & Refraction |
-| :---: | :---: |
-| ![Day/Night Lighting](images/day_night_cycle.png) | ![Water Reflections](images/water_reflections.png) |
-
-| Procedural Continent Map | Sunlight Specular Shading |
-| :---: | :---: |
-| ![Procedural Map](images/procedural_map.png) | ![Sunlight on Water](images/sunlight_water.png) |
+### 📊 File Facts (Measured)
+- **File size:** `50,217 bytes` (~49 KB)
+- **Lines of code:** `944 lines`
+- **Compressed:** `17.8 KB gzipped`
+- **External assets:** `0` (Zero 3D models, zero images, zero audio files, 0 non-ASCII bytes)
 
 ---
 
-## ✨ Features & Architecture
+## 📖 The Build Log & Architecture
 
-- **100% Single-File Architecture**: The whole experience lives inside `index.html`. Open it directly in any modern browser without web servers, bundlers, or asset downloads.
-- **The Font is the Texture**: Renders through `Cascadia Mono` (with monospace fallbacks). Characters are selected using a typographic density ladder (`.,:;+*%#@`) based on material, slope, and illumination.
-- **Ray-Marched Heightmap Engine**:
-  - The landscape is governed by an elevation grid sampled bilinearly.
-  - Every column of characters casts a ray forward through the world to sample elevation, hit distance, surface type, and lighting.
-- **Dual-Slab Arch & Bridge Geometry**:
-  - Solves the classic heightmap limitation (where you cannot normally have tunnels or overpasses).
-  - Gate and bridge cells track floor, ceiling, and parabolic arch curves so you can stand on top *and* walk underneath with full physical collision.
-- **Ray-Traced Water Simulation**:
-  - Water does not use canned wave textures.
-  - Surface rays bounce upward to capture environmental reflections (trees, hills, sky).
-  - Secondary rays refract downward to sample depth and render the submerged riverbed.
-  - Surface perturbation angles the rays dynamically, creating organic water disturbance and reflection breaking.
-- **Dynamic Day / Night Cycle & Shadow Casting**:
-  - Sun and moon cycle across the sky.
-  - Because text cannot be rendered "darker than the canvas", brightness is represented through typographic character weight and color blending.
-  - Mountain ridges and terrain dynamically occlude the sun to cast sweeping terrain shadows.
-- **Procedural Continents & Gravity River Carving**:
-  - Seed-driven fractal noise generates sprawling landmasses, mountain chains, and coastal archipelagos.
-  - Rivers are formed by simulating gravity across the elevation gradient to carve natural drainage valleys.
+### 1. The World: 1024 × 1024 Heightmap with Dual-Slab Arch
+The world is a $1024 \times 1024$ elevation grid sampled bilinearly. Every cell stores terrain elevation—**except the gate**. 
+
+To overcome the classic heightmap limitation (which cannot represent tunnels or bridges), gate cells store both a floor and a roof, with an analytical parabolic arch curve:
+```javascript
+gFloor[i] = BASE; 
+gRoof[i]  = BASE + WALL;
+// Arch curve: underside = spring + rise * sqrt(1 - u^2)
+```
+This dual-slab structure allows physical geometry both above and below the passage.
+
+![Heightmap and Arch Math](images/02_heightmap_arch_math.jpg)
+
+---
+
+### 2. v1: The ASCII Column Renderer
+In the original software renderer, each screen column tracked open row-spans (rather than a simple 1D horizon buffer). When a ray reached the gate, it drew the arch ceiling, peered through the opening to draw what was behind it, and rendered the wall above and floor below.
+
+Materials are mapped to typographic density ramps using **Cascadia Mono**:
+- **Grass:** `.,:;+*%#`
+- **Rock:** `.:-=+*#%@`
+- **Brick:** `=+#H%` (with `_` and `|` mortar)
+- **Water:** `~ - .`
+
+![v1 ASCII Column Renderer](images/03_v1_ascii_column_renderer.jpg)
+
+---
+
+### 3. The ANSI Experiment
+To improve resolution in terminal/text mode, ANSI quadrant blocks (`▀ ▄ ▖ ▗ ▘ ▝`) were evaluated to pack $2 \times 2$ sub-cells with 2 colors per character.
+
+**Verdict:** *Rejected.* While it provided a 4x grid density, limiting each cell to two colors flattened the lighting and produced fewer visible colors than native per-pixel canvas rendering.
+
+![ANSI Block Quantization Experiment](images/04_ansi_block_quantization.jpg)
+
+---
+
+### 4. The Solution: A Pure WebGL2 Ray Marcher
+The renderer was rewritten as an in-file WebGL2 ray marcher casting **1 ray per pixel every frame**:
+- **Float Textures**: The heightmap, material kinds, and tree distributions are packed into floating-point GPU textures.
+- **Hierarchical Grid Traversal**: An $8 \times 8$ max-height grid accelerates ray marching by skipping empty air without stepping through empty space.
+- **Procedural Shading**: Running-bond brick pattern with procedural mortar grooves, voussoir keystone arch wedges, water Fresnel reflections, and real-time shadow rays.
+
+![WebGL2 Ray Marcher](images/05_webgl2_ray_marcher.jpg)
+
+---
+
+### 5. Movement & Collision Physics
+The exact same collision routines govern both the ASCII and ray-traced modes:
+- Step-height tolerance allows walking up the stairs along the curtain wall.
+- Arch clearance allows walking smoothly under the gate or climbing up and leaping across the merlons.
+- Physics: $v_z = 7.5$, $\text{gravity} = 22$.
+
+![Walk Under Arch or Jump Along the Top](images/06_collision_arch_physics.jpg)
+
+---
+
+### 6. ASCII Lives On: The Glyph Overlay
+The ASCII heritage was preserved as a real-time post-processing stage. Pressing **`G`** cycles the glyph overlay mode:
+- **Off:** Pure ray-traced WebGL2 view
+- **Subtle:** 8% contrast text lattice over lit surfaces
+- **Strong:** Full retro monospace terminal aesthetic using the density ramp `" .:-=+*#%@"`
+
+![ASCII Glyph Overlay Modes](images/07_ascii_overlay_toggle.jpg)
+
+---
+
+### 7. Performance: 60 FPS on Retina Displays
+On high-DPI (Retina) displays, rendering at device pixel ratio ($\text{DPR}=2$) means processing **4× the pixels**, each casting primary and shadow rays.
+
+By decoupling the internal ray-marching resolution from the canvas display size and introducing dynamic adaptive resolution scaling, the engine maintains a stable **60 FPS**.
+
+![Retina 60 FPS Optimization](images/08_retina_60fps_optimization.jpg)
+
+---
+
+### 8. Final Overview
+Everything is self-contained in a single, zero-dependency file:
+
+![Final Stats Overview](images/09_final_stats_overview.jpg)
 
 ---
 
 ## 🎮 Controls
 
-Click the canvas to lock the mouse pointer and look around. Press `ESC` to release.
+Click the screen to lock the mouse pointer and look around. Press `ESC` to release.
 
 | Key / Input | Action |
 | :--- | :--- |
-| **W / A / S / D** | Move Forward / Left / Backward / Right |
-| **Mouse Look** | Yaw & Pitch Camera Orientation |
-| **Arrow Keys** | Alternative Camera Rotation |
+| **W / A / S / D** | Walk Forward / Left / Backward / Right |
+| **Mouse Look** | Yaw & Pitch camera rotation |
+| **Arrow Keys** | Alternative camera rotation |
 | **Space** | Jump |
 | **Shift (Hold)** | Sprint |
-| **G** | Cycle Glyph Rendering Mode |
-| **[ / ]** | Decrease / Increase Render Resolution Scale |
-| **- / =** | Adjust Font Size |
+| **G** | Cycle ASCII overlay mode (`off` / `subtle` / `strong`) |
+| **[ / ]** | Adjust resolution scale down / up |
+| **- / =** | Adjust font size |
 
 ---
 
-## 🚀 Getting Started
+## 🚀 Running Locally
 
-Simply clone or download this repository, and open [`index.html`](index.html) in your browser:
+No build tools, Node.js, or local servers are required. Clone and open [`index.html`](index.html):
 
 ```bash
 git clone https://github.com/Dankwa-Wadie/ansi_game.git
 cd ansi_game
-open index.html # On macOS, or double-click index.html
+open index.html # On macOS, or double-click index.html in file explorer
 ```
 
 ---
@@ -80,7 +130,7 @@ open index.html # On macOS, or double-click index.html
 
 This project is licensed under the **MIT License**.
 
-Under this license, you are free to use, modify, and distribute this software for personal or commercial projects, **provided that you retain the original copyright notice and give appropriate credit to the author**:
+You are free to use, modify, study, and distribute this software for personal or commercial projects, **provided that you retain the original copyright notice and give appropriate credit to the author**:
 
 ```text
 ASCII Gate / ANSI Game

@@ -139,6 +139,23 @@ for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
   light[i] = 0.18 + 0.82 * L;
 }
 
+// --- building blocks (voxels) -------------------------------------------------
+// A true-3D layer on top of the heightmap: VX x VY x VZ one-unit blocks centred on the castle.
+// 0 empty, then the hotbar: 1 stone brick, 2 wood planks, 3 glass, 4 cobblestone, 5 dirt, 6 leaves,
+// 7 sandstone, 8 dark planks, 9 glowstone.
+const VX = 128, VY = 128, VZ = 48, VOX_X = C - 64, VOX_Y = C - 64, VOX_Z = 0;
+const vox = new Uint8Array(VX * VY * VZ);
+const BLOCKS = ['', 'stone brick', 'wood planks', 'glass', 'cobblestone', 'dirt', 'leaves', 'sandstone', 'dark planks', 'glowstone'];
+const BLOCK_SWATCH = ['', '#b4ab9c', '#a06c3a', '#bfe0ea', '#8d8a85', '#74522f', '#3f7a2c', '#d9c08a', '#55361c', '#ffd77a'];
+let blockSel = 1;
+const vIdx = (x, y, z) => (z * VY + y) * VX + x;          // x fastest, then y, then z: same as the 3D texture
+function voxCell(wx, wy, wz) {                             // grid coords of a world point, or null outside the grid
+  const x = Math.floor(wx) - VOX_X, y = Math.floor(wy) - VOX_Y, z = Math.floor(wz) - VOX_Z;
+  return x < 0 || y < 0 || z < 0 || x >= VX || y >= VY || z >= VZ ? null : [x, y, z];
+}
+// Builds only last for the current run: every session starts with just the castle, terrain and trees.
+try { localStorage.removeItem('asciiGate.voxels.v1'); } catch (e) {}   // drop builds saved by earlier versions
+
 // --- GPU renderer (WebGL2) -----------------------------------------------------
 // One ray per screen pixel, marched through the same world data the CPU renderer uses:
 // the heightmap, structure columns, gate cells (floor + roof + arch) and trees, all uploaded
@@ -163,6 +180,14 @@ uniform vec3 uPos, uFwd, uRight, uUp, uSun;
 uniform vec2 uRes;
 uniform float uTanH, uTime;
 uniform vec4 uGate;                         // centre x, half width, spring, rise
+uniform highp usampler3D tVox;
+uniform vec4 uSel;                          // targeted block: min corner, w = 1 block / 2 ground footprint / 0 none
+uniform vec4 uSnail;                        // snail: x, y, ground z, heading (z < -100 = no snail)
+uniform vec4 uSnail2;                       // pitch (follows slopes / climbing), eating 0..1, scale, unused
+uniform vec4 uEatCell;                      // block being gnawed: min corner, w = progress 0..1 (0 = none)
+uniform vec4 uEatMouth;                     // bite sphere: centre, radius
+uniform sampler2D tTrail;                   // slime trail, one texel per map cell
+const ivec3 VOX0 = ivec3(${VOX_X}, ${VOX_Y}, ${VOX_Z}), VOXN = ivec3(${VX}, ${VY}, ${VZ});
 const float N_ = ${N}.0, TB_ = ${TB}.0, TN_ = ${TN}.0, WATER_ = ${WATER}.0, MAXD_ = ${MAXD}.0, MAXH_ = ${MAXH}.0;
 out vec4 o;
 
@@ -185,7 +210,43 @@ float archUnder(vec2 p) { float u = clamp((p.x - uGate.x) / uGate.y, -1., 1.); r
 // Solid test. Returns material (or -1) and sets gK, the kind of surface:
 // 0 terrain, 1 structure, 2 gate floor, 3 gate roof/arch, 4 trunk, 5 pine, 6 leafy, 7 bush, 8 water
 int gK; vec4 gTree; float gTreeR;
+bool gSkipGlass = false;                    // set while looking through a pane, and for shadow rays
+// The snail, built from distance functions (no model): a slug body, neck, eye stalks and a shell.
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r) { vec3 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0., 1.); return length(pa - ba * h) - r; }
+vec3 snailLocal(vec3 p) {                    // +x forward, +z up, origin on the ground under the snail, in unscaled units
+  vec3 q = p - uSnail.xyz; float c = cos(uSnail.w), s = sin(uSnail.w);
+  q = vec3(c * q.x + s * q.y, -s * q.x + c * q.y, q.z);
+  float cp = cos(uSnail2.x), sp = sin(uSnail2.x);    // tilt nose-up on slopes and walls
+  q = vec3(cp * q.x + sp * q.z, q.y, -sp * q.x + cp * q.z);
+  return q / uSnail2.z;
+}
+int gSnailPart;                               // 0 body, 1 shell, 2 eyes
+float snailSDF(vec3 p) {
+  vec3 q = snailLocal(p);
+  float bob = uSnail2.y * sin(uTime * 14.) * .05;  // head bobs while gnawing
+  vec3 head = vec3(.66, 0, .32 + bob);
+  float body = sdCapsule(q, vec3(-.68, 0, .13), vec3(.5, 0, .15), .16 - .06 * smoothstep(-.2, -.68, q.x));
+  float neck = sdCapsule(q, vec3(.44, 0, .16), head, .12);
+  float stalks = min(sdCapsule(q, head + vec3(-.02, .05, 0), vec3(.9, .16, .72 + bob), .028), sdCapsule(q, head + vec3(-.02, -.05, 0), vec3(.9, -.16, .72 + bob), .028));
+  float eyes = min(length(q - vec3(.9, .16, .72 + bob)), length(q - vec3(.9, -.16, .72 + bob))) - .065;
+  float soft = min(min(body, neck), stalks);
+  float shell = length((q - vec3(-.24, 0, .56)) * vec3(1., 1.3, 1.)) / 1.3 - .4;
+  float d = min(min(soft, shell), eyes);
+  gSnailPart = d == shell ? 1 : d == eyes ? 2 : 0;
+  return d * uSnail2.z;
+}
+
+// 11 snail (material 19 body, 20 shell)
+// 10 building block (material 9 + block id: 10 stone brick, 11 wood, 12 glass, 13 cobble, 14 dirt,
+//    15 leaves, 16 sandstone, 17 dark planks, 18 glowstone)
 int solid(vec3 p) {
+  if (uSnail.z > -100.) { vec3 d = p - uSnail.xyz - vec3(0, 0, .2 * uSnail2.z); if (dot(d, d) < 2.3 * uSnail2.z * uSnail2.z && snailSDF(p) < 0.) { gK = 11; return 19 + gSnailPart; } }
+  ivec3 vc = ivec3(floor(p)) - VOX0;
+  if (all(greaterThanEqual(vc, ivec3(0))) && all(lessThan(vc, VOXN))) {
+    uint v = texelFetch(tVox, vc, 0).r;
+    bool bitten = uEatCell.w > 0. && all(equal(ivec3(floor(p)), ivec3(uEatCell.xyz))) && length(p - uEatMouth.xyz) < uEatMouth.w;
+    if (v > 0u && !(gSkipGlass && v == 3u) && !bitten) { gK = 10; return 9 + int(v); }
+  }
   ivec2 c = ivec2(floor(p.xy));
   if (c.x < 0 || c.y < 0 || c.x >= int(N_) || c.y >= int(N_)) { gK = 8; return p.z < WATER_ ? 3 : -1; }
   vec4 cd = texelFetch(tCell, c, 0);
@@ -259,20 +320,37 @@ vec3 voussoirs(vec3 p, float t) {                        // arch underside: wedg
   return stone(vec3(p.y, 0., ang), vec3(0, 1, 0), t);
 }
 
-float shadow(vec3 p) {
+vec2 faceUV(vec3 b, vec3 n) { return abs(n.z) > .5 ? b.xy : vec2(abs(n.x) > .5 ? b.y : b.x, b.z); }
+float worleyEdge(vec2 p) {                               // distance between nearest two cells: small on stone joints
+  vec2 i = floor(p), f = fract(p); float d1 = 8., d2 = 8.;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 g = vec2(x, y), o = vec2(hash(i + g), hash(i + g + 19.7)) * .8 + .1;
+    float d = length(g + o - f);
+    if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+  }
+  return d2 - d1;
+}
+vec3 planks(vec2 uv, vec3 tint) {                        // 4 boards per block, grain, dark seams
+  float board = floor(uv.y * 4.), seam = 1. - smoothstep(.03, .07, min(fract(uv.y * 4.), 1. - fract(uv.y * 4.)) / 4.);
+  float grain = vnoise(vec2(uv.x * 2.5 + board * 7.3, uv.y * 40.)) * .5 + vnoise(vec2(uv.x * 9., board * 3.1)) * .5;
+  return tint * (.78 + .3 * grain) * (.9 + .2 * hash(vec2(board, floor(uv.x)))) * (1. - .45 * seam);
+}
+float shadow0(vec3 p);
+float shadow(vec3 p) { bool k = gSkipGlass; gSkipGlass = true; float s = shadow0(p); gSkipGlass = k; return s; }   // glass lets sunlight through
+float shadow0(vec3 p) {
   float t = .06;
   for (int i = 0; i < 40; i++) {
     vec3 q = p + uSun * t;
     if (q.z > MAXH_) return 1.;
     ivec2 bc = ivec2(floor(q.xy / 8.));
     float bm = (bc.x >= 0 && bc.y >= 0 && bc.x < int(N_) / 8 && bc.y < int(N_) / 8) ? texelFetch(tMax, bc, 0).r : WATER_;
-    if (q.z > bm) {                                      // sun rays only climb: above this block's max, nothing here can block
+    if (q.z > bm && length(q.xy - uSnail.xy) > 2.5) {    // sun rays only climb: above this block's max, nothing here can block
       vec2 bmin = vec2(bc) * 8., bmax = bmin + 8.;
       vec2 dist = mix(q.xy - bmin, bmax - q.xy, step(0., uSun.xy)) / max(abs(uSun.xy), vec2(1e-5));
       t += min(dist.x, dist.y) + .02;
     } else {
       if (solid(q) >= 0) return 0.;
-      t += .06 + t * .1;
+      t += length(q.xy - uSnail.xy) < 2. ? .02 : .06 + t * .1;   // fine steps through the snail's thin shapes
     }
     if (t > 90.) break;
   }
@@ -284,27 +362,56 @@ void main() {
   vec3 rd = normalize(uFwd + uRight * ndc.x * uTanH + uUp * ndc.y * uTanH * uRes.y / uRes.x);
   vec3 ro = uPos;
   float t = .05, tp = .05; int hit = -1;
+  // where this ray passes the snail's bounding sphere: there we step by its distance field so it can't be missed
+  float sEnter = 1e9, sExit = -1.;
+  if (uSnail.z > -100.) {
+    vec3 sc = uSnail.xyz + vec3(0, 0, .2 * uSnail2.z), oc = ro - sc; float sr = 1.52 * uSnail2.z;
+    float bq = dot(oc, rd), cq = dot(oc, oc) - sr * sr, disc = bq * bq - cq;
+    if (disc > 0.) { sEnter = -bq - sqrt(disc); sExit = -bq + sqrt(disc); }
+  }
+  // see-through glass: the first pane records its reflection, then the ray carries on behind it
+  bool thruGlass = false; vec3 glassRefl = vec3(0); float glassFr = 0.;
+  for (int pass = 0; pass < 2; pass++) {
+  hit = -1;
   for (int i = 0; i < 1000; i++) {
     vec3 p = ro + rd * t;
     if (t > MAXD_ || (p.z > MAXH_ && rd.z >= 0.)) break;
     int m = solid(p);
     if (m >= 0) { hit = m; break; }
     tp = t;
-    float st = .015 + t * .0065;
+    float st0 = .015 + t * .0065, st = st0;
     // empty-space skipping with an 8x8-cell max-height grid
     ivec2 bc = ivec2(floor(p.xy / 8.));
     float bm = (bc.x >= 0 && bc.y >= 0 && bc.x < int(N_) / 8 && bc.y < int(N_) / 8) ? texelFetch(tMax, bc, 0).r : WATER_;
-    if (p.z > bm + .05) {
+    if (p.z > bm + .05 && length(p.xy - uSnail.xy) > 2.5) {   // never skip over the snail
       vec2 bmin = vec2(bc) * 8., bmax = bmin + 8.;
       vec2 dist = mix(p.xy - bmin, bmax - p.xy, step(0., rd.xy)) / max(abs(rd.xy), vec2(1e-5));
       float vert = rd.z < 0. ? (p.z - bm) / -rd.z : 1e9;
       st = max(st, min(min(dist.x, dist.y) + .02, vert));
     }
+    // the snail is too small for the skipping grid: never jump past its bounding sphere, and inside it
+    // step by its distance field so even the thin stalks are hit
+    if (t < sEnter) st = min(st, max(sEnter - t, .002));
+    else if (t < sExit) st = clamp(snailSDF(p) * .9, .003, st0);
     t += st;
   }
+  if (hit >= 0) for (int i = 0; i < 8; i++) { float mt = (t + tp) * .5; if (solid(ro + rd * mt) >= 0) t = mt; else tp = mt; }
+  if (hit == 12 && pass == 0) {
+    vec3 gb = ro + rd * t, ga = ro + rd * tp, d = abs(floor(gb) - floor(ga));
+    vec3 gn = d.x > .5 ? vec3(-sign(rd.x), 0, 0) : d.y > .5 ? vec3(0, -sign(rd.y), 0) : vec3(0, 0, -sign(rd.z));
+    vec3 q = fract(gb), e3 = min(q, 1. - q) + abs(gn) * 9.;
+    if (min(e3.x, min(e3.y, e3.z)) > .075) {               // the pane, not the frame: look through it
+      vec3 rf = reflect(rd, gn);
+      glassFr = .08 + .55 * pow(1. - max(dot(-rd, gn), 0.), 4.);
+      glassRefl = sky(rf) + vec3(1., .9, .7) * pow(max(dot(rf, uSun), 0.), 300.) * 2.;
+      thruGlass = true; gSkipGlass = true; tp = t; t += .01;
+      continue;
+    }
+  }
+  break;
+  }
   vec3 col;
-  if (hit < 0) { col = sky(rd); o = vec4(col, 1.); return; }
-  for (int i = 0; i < 8; i++) { float mt = (t + tp) * .5; if (solid(ro + rd * mt) >= 0) t = mt; else tp = mt; }
+  if (hit < 0) { col = sky(rd); if (thruGlass) col = mix(col * vec3(.86, .95, .97), glassRefl, glassFr); o = vec4(col, 1.); return; }
   vec3 b = ro + rd * t, a = ro + rd * tp;
   hit = solid(b); int k = gK; vec4 tr = gTree;
 
@@ -318,6 +425,14 @@ void main() {
   else if (k == 5) n = normalize(vec3(normalize(b.xy - tr.xy + 1e-4), .65));
   else if (k == 6) n = normalize(vec3(b.xy - tr.xy, (b.z - (tr.z + tr.w * .72)) / 1.2));
   else if (k == 7) n = normalize(vec3(b.xy - tr.xy, b.z - tr.z + .2));
+  else if (k == 11) {                                     // snail: gradient of its distance field
+    vec2 e = vec2(.01, 0.);
+    n = normalize(vec3(snailSDF(b + e.xyy) - snailSDF(b - e.xyy), snailSDF(b + e.yxy) - snailSDF(b - e.yxy), snailSDF(b + e.yyx) - snailSDF(b - e.yyx)));
+  }
+  else if (k == 10) {                                     // block: the face we crossed into it through
+    vec3 d = abs(floor(b) - floor(a));
+    n = d.x > .5 ? vec3(-sign(rd.x), 0, 0) : d.y > .5 ? vec3(0, -sign(rd.y), 0) : vec3(0, 0, -sign(rd.z));
+  }
   else if (k == 3 && b.z - archUnder(b.xy) < .06 && a.z < b.z + .5) {
     // arch underside: exact normal from the curve z = spring + rise * sqrt(1 - u^2)
     float u = clamp((b.x - uGate.x) / uGate.y, -.995, .995);
@@ -342,7 +457,49 @@ void main() {
   else if (hit == 7) alb = vec3(.10, .32, .16) * (.7 + .6 * vnoise(b.xy * 4.3 + b.z * 3.1));
   else if (hit == 8) alb = vec3(.20, .46, .14) * (.7 + .6 * vnoise(b.xy * 3.3 + b.z * 2.7));
   else if (hit == 9) alb = vec3(.18, .42, .15) * (.8 + .4 * pn);
+  else if (hit == 10) alb = stone(b, n, t);
+  else if (hit == 11) alb = planks(faceUV(b, n), vec3(.62, .42, .23));
+  else if (hit == 12) alb = vec3(.75, .88, .92);
+  else if (hit == 13) {                                   // cobblestone: irregular stones, dark joints
+    vec2 uv = faceUV(b, n) * 3.2; float e = worleyEdge(uv);
+    alb = mix(vec3(.24, .23, .22), vec3(.56, .54, .51) * (.8 + .35 * hash(floor(uv + .5))) * (.9 + .2 * vnoise(uv * 3.)), smoothstep(.04, .12, e));
+  }
+  else if (hit == 14) { vec2 uv = faceUV(b, n); alb = vec3(.47, .33, .2) * (.75 + .3 * vnoise(uv * 7.) + .15 * vnoise(uv * 23.)); }
+  else if (hit == 15) {                                   // leaves: clumps with dark gaps
+    vec2 uv = faceUV(b, n) * 6.; float c = vnoise(uv) * .6 + vnoise(uv * 2.7) * .4;
+    alb = vec3(.18, .44, .14) * mix(.35, 1.15, smoothstep(.3, .6, c));
+  }
+  else if (hit == 16) {                                   // sandstone: smooth top, layered sides
+    vec2 uv = faceUV(b, n);
+    float bands = abs(n.z) > .5 ? 1. : .9 + .1 * sin(uv.y * 25. + vnoise(uv * 4.) * 3.);
+    alb = vec3(.86, .76, .53) * bands * (.92 + .1 * vnoise(uv * 12.));
+  }
+  else if (hit == 17) alb = planks(faceUV(b, n), vec3(.34, .21, .11));
+  else if (hit == 18) {                                   // glowstone: warm cells
+    vec2 uv = faceUV(b, n) * 3.; float e = worleyEdge(uv);
+    alb = mix(vec3(.75, .45, .15), vec3(1., .86, .5), smoothstep(.05, .25, e));
+  }
   else alb = vec3(.5);
+  if (hit == 20) {                                        // shell: a spiral of brown and cream bands
+    vec3 q = snailLocal(b) - vec3(-.12, 0, .56);
+    float ang = atan(q.z, q.x) / 6.2832, r = length(q.xz);
+    float band = fract(ang + r * 3.2 + abs(q.y) * 1.5);
+    alb = mix(vec3(.42, .24, .12), vec3(.86, .72, .48), smoothstep(.35, .5, band) * (1. - smoothstep(.85, .98, band)));
+    alb *= .85 + .2 * vnoise(q.xz * 18.);
+  }
+  else if (hit == 19) alb = vec3(.66, .62, .55) * (.85 + .2 * vnoise(b.xy * 30.));
+  else if (hit == 21) alb = vec3(.05, .05, .06);
+  if (k == 10 && uEatCell.w > 0. && all(equal(floor(b), uEatCell.xyz))) {   // gnawing: cracks spread, the bite rim darkens
+    float cr = worleyEdge(faceUV(b, n) * 4.);
+    alb *= 1. - .6 * (1. - smoothstep(.0, .04 + .05 * uEatCell.w, cr)) * smoothstep(.0, .25, uEatCell.w);
+    alb *= mix(.35, 1., smoothstep(.0, .15, length(b - uEatMouth.xyz) - uEatMouth.w));
+  }
+  if (k == 10) {                                          // a thin dark rim on every block edge
+    vec3 q = fract(b);
+    vec3 e3 = min(q, 1. - q) + abs(n) * 9.;                // ignore the axis we're facing along
+    float e = min(e3.x, min(e3.y, e3.z));
+    alb *= mix(.72, 1., smoothstep(.0, .035 + t * .0008, e));
+  }
 
   float sh = t < 140. ? shadow(a + n * .03) : 1.;                       // start outside the surface, not inside it
   float lam = max(dot(n, uSun), 0.);
@@ -353,10 +510,30 @@ void main() {
     vec3 rf = reflect(rd, wn);
     float fr = .15 + .85 * pow(1. - max(dot(-rd, wn), 0.), 4.);
     col = mix(vec3(.07, .20, .30), sky(rf), fr) * (.6 + .4 * sh) + vec3(1., .9, .7) * pow(max(dot(rf, uSun), 0.), 200.) * 2. * sh;
-  } else col = alb * (amb + vec3(1., .95, .84) * 1.05 * lam * sh);
+  } else if (hit == 12) {                                // glass frame (the pane itself is see-through, handled in the march)
+    col = vec3(.80, .90, .94) * (amb + vec3(1., .95, .84) * lam * (.5 + .5 * sh));
+  } else if (hit == 18) col = alb * 1.25;                // glowstone is lit from within: no shading or shadow
+  else col = alb * (amb + vec3(1., .95, .84) * 1.05 * lam * sh);
+  if (hit >= 19 && hit <= 21) col += vec3(1., .95, .85) * pow(max(dot(reflect(rd, n), uSun), 0.), hit == 20 ? 60. : 30.) * (hit == 20 ? .25 : .55) * sh;   // wet sheen
+  if (n.z > .5 && k != 11) {                              // slime trail: a silvery glistening streak on the ground
+    float tv = smoothstep(.2, .55, texture(tTrail, b.xy / N_).r);
+    if (tv > 0.) {
+      col = mix(col, col * 1.05 + vec3(.13, .15, .17), tv * .6);
+      col += vec3(1.) * pow(max(dot(reflect(rd, n), uSun), 0.), 40.) * .6 * tv * sh;
+    }
+  }
+  if (uSel.w > 0.) {                                      // outline the targeted block (or the ground footprint)
+    vec3 q = b - uSel.xyz;
+    if (all(greaterThan(q, vec3(-.03))) && all(lessThan(q, vec3(1.03)))) {
+      vec3 e3 = min(abs(q), abs(1. - q)); float w = .03 + t * .0015;
+      vec3 s3 = step(e3, vec3(w));
+      if ((uSel.w > 1.5 && abs(n.z) > .5) ? (s3.x + s3.y > .5) : (s3.x + s3.y + s3.z > 1.5)) col = mix(col, vec3(1.), .8);
+    }
+  }
 
   float f = t < 45. ? 0. : 1. - exp(-(t - 45.) / 120.);
   col = mix(col, vec3(.62, .73, .90), clamp(f, 0., 1.));
+  if (thruGlass) col = mix(col * vec3(.86, .95, .97), glassRefl, glassFr);
   o = vec4(col, 1.);
 }`;
 
@@ -424,17 +601,25 @@ function glSetup() {
       const j = (y >> 3) * M + (x >> 3); mx[j] = Math.max(mx[j], top);
     }
   }
+  for (let z = 0; z < VZ; z++) for (let y = 0; y < VY; y++) for (let x = 0; x < VX; x++) if (vox[vIdx(x, y, z)]) {
+    const j = ((y + VOX_Y) >> 3) * M + ((x + VOX_X) >> 3); mx[j] = Math.max(mx[j], VOX_Z + z + 1);
+  }
+  const tVox = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, tVox);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8UI, VX, VY, VZ, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, vox);
+  for (const pn of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, pn, gl.NEAREST);
   const tex = {
     tGround: glTex(N, N, gl.R32F, gl.RED, gl.FLOAT, ground),
     tCell: glTex(N, N, gl.RGBA32F, gl.RGBA, gl.FLOAT, cell),
     tTreeA: glTex(TN, TN, gl.RGBA32F, gl.RGBA, gl.FLOAT, ta),
     tTreeB: glTex(TN, TN, gl.RGBA32F, gl.RGBA, gl.FLOAT, tb),
     tMax: glTex(M, M, gl.R32F, gl.RED, gl.FLOAT, mx),
+    tTrail: glTex(N, N, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(N * N), gl.LINEAR),
   };
   const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-  GLR = { scene, post, tex, fbo: gl.createFramebuffer(), sceneTex: null, w: 0, h: 0, font: null, fontKey: '' };
+  GLR = { scene, post, tex, tVox, mx, M, fbo: gl.createFramebuffer(), sceneTex: null, w: 0, h: 0, font: null, fontKey: '' };
 }
 function glFont(cwPx, chPx) {                    // ASCII ramp atlas, rebuilt when the cell size changes
   const key = cwPx + 'x' + chPx;
@@ -480,6 +665,18 @@ function renderGL() {
   gl.uniform3f(scene.u.uSun, SX, SY, SZ); gl.uniform2f(scene.u.uRes, w, h);
   gl.uniform1f(scene.u.uTanH, TANH); gl.uniform1f(scene.u.uTime, T);
   const g = gates[0]; gl.uniform4f(scene.u.uGate, g.c, g.hw, g.spring, g.rise);
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_3D, GLR.tVox); gl.uniform1i(scene.u.tVox, unit++);
+  if (snail) {
+    const up = Math.max(0, Math.sin(snail.pitch)) * (snail.pitch > 0.7 ? 1 : 0), hx = Math.cos(snail.heading), hy = Math.sin(snail.heading);
+    const off = snail.wallDist * up - 0.02;
+    gl.uniform4f(scene.u.uSnail, snail.x + hx * off, snail.y + hy * off, snail.z + 0.03 + 0.7 * SNAIL_SCALE * up, snail.heading);
+    gl.uniform4f(scene.u.uSnail2, snail.pitch, snail.eatCell ? 1 : 0, SNAIL_SCALE, 0);
+    const e = snail.eatCell;
+    gl.uniform4f(scene.u.uEatCell, e ? e[0] + VOX_X : 0, e ? e[1] + VOX_Y : 0, e ? e[2] + VOX_Z : 0, e ? Math.max(0.001, snail.eatProgress) : 0);
+    gl.uniform4f(scene.u.uEatMouth, snail.mouth[0], snail.mouth[1], snail.mouth[2], 0.12 + snail.eatProgress * 0.9);
+  } else gl.uniform4f(scene.u.uSnail, 0, 0, -1000, 0);
+  if (target) gl.uniform4f(scene.u.uSel, target.box[0], target.box[1], target.box[2], target.hitBlock ? 1 : 2);
+  else gl.uniform4f(scene.u.uSel, 0, 0, 0, 0);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h);
@@ -547,6 +744,14 @@ function surfaceAt(x, y, feet) {
       if (t !== 3 && r < 0.45) standKind = 0;
     }
   }
+  // building blocks in this column: tops within a step are ground, anything taller is a ceiling or a wall
+  const vx = ix - VOX_X, vy = iy - VOX_Y;
+  if (vx >= 0 && vy >= 0 && vx < VX && vy < VY) for (let z = 0; z < VZ; z++) {
+    if (!vox[vIdx(vx, vy, z)]) continue;
+    const bot = VOX_Z + z, top = bot + 1;
+    if (top <= feet + STEP) { if (top > SG) { SG = top; standKind = 4; } }
+    else if (bot < SC) SC = bot;
+  }
 }
 function bilerp(x, y) {
   let fx = x - 0.5, fy = y - 0.5;
@@ -562,9 +767,75 @@ function canStand(x, y) {
 }
 surfaceAt(px, py, 99); fz = SG;
 
+// --- building: aim, place, break --------------------------------------------------
+const REACH = 7;
+let target = null;      // { box: world min corner to outline, hitBlock, sel: [x,y,z] block hit, place: [x,y,z] empty cell }
+function worldSolid(x, y, z) {                    // terrain and structures, for aiming (trees ignored)
+  const ix = Math.floor(x), iy = Math.floor(y);
+  if (ix < 0 || iy < 0 || ix >= N || iy >= N) return z < WATER;
+  const i = iy * N + ix, k = kind[i];
+  if (k === 1) return z < sH[i];
+  if (k === 2) return z < gFloor[i] || (z < gRoof[i] && z > archUnder(gates[gid[i]], x, y));
+  return z < Math.max(bilerp(x, y), WATER);
+}
+function pickTarget() {
+  const cp = Math.cos(pitch), dx = Math.cos(yaw) * cp, dy = Math.sin(yaw) * cp, dz = Math.sin(pitch);
+  let prev = null; target = null;
+  for (let t = 0.1; t < REACH; t += 0.02) {
+    const x = px + dx * t, y = py + dy * t, z = pz + dz * t, c = voxCell(x, y, z);
+    if (c && vox[vIdx(...c)]) { target = { sel: c, place: prev, hitBlock: true, box: [c[0] + VOX_X, c[1] + VOX_Y, c[2] + VOX_Z] }; return; }
+    if (worldSolid(x, y, z)) {
+      if (prev) target = { sel: null, place: prev, hitBlock: false, box: [prev[0] + VOX_X, prev[1] + VOX_Y, prev[2] + VOX_Z] };
+      return;
+    }
+    if (c && (!prev || c[0] !== prev[0] || c[1] !== prev[1] || c[2] !== prev[2])) prev = c;
+    if (!c) prev = null;
+  }
+}
+function setBlock(c, v) {
+  vox[vIdx(...c)] = v;
+  if (GLR) {
+    gl.bindTexture(gl.TEXTURE_3D, GLR.tVox);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, c[0], c[1], c[2], 1, 1, 1, gl.RED_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array([v]));
+    if (v) {                                        // keep the empty-space grid conservative
+      const bx = (c[0] + VOX_X) >> 3, by = (c[1] + VOX_Y) >> 3, j = by * GLR.M + bx, top = VOX_Z + c[2] + 1;
+      if (top > GLR.mx[j]) {
+        GLR.mx[j] = top; gl.bindTexture(gl.TEXTURE_2D, GLR.tex.tMax);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, bx, by, 1, 1, gl.RED, gl.FLOAT, new Float32Array([top]));
+      }
+    }
+  }
+}
+function overlapsPlayer(c) {
+  const x = c[0] + VOX_X, y = c[1] + VOX_Y, z = c[2] + VOX_Z, r = 0.3;
+  return px + r > x && px - r < x + 1 && py + r > y && py - r < y + 1 && fz + HEIGHT > z && fz < z + 1;
+}
+cv.addEventListener('mousedown', e => {
+  if (document.pointerLockElement !== cv || !useGL || !target) return;
+  if (e.button === 0 && target.hitBlock) setBlock(target.sel, 0);
+  if (e.button === 2 && target.place && !overlapsPlayer(target.place)) setBlock(target.place, blockSel);
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('wheel', e => { if (!useGL) return; blockSel = ((blockSel - 1 + (e.deltaY > 0 ? 1 : -1) + 9) % 9) + 1; }, { passive: true });
+function drawHotbar() {                           // nine slots above the help line; selected one raised and named
+  const S = 44, G = 6, w = 9 * S + 8 * G, x0 = Math.round((innerWidth - w) / 2), y0 = innerHeight - chh - S - 14;
+  ctx.font = FONT(); ctx.textBaseline = 'top';
+  for (let i = 1; i <= 9; i++) {
+    const x = x0 + (i - 1) * (S + G), sel = i === blockSel, y = y0 - (sel ? 6 : 0);
+    ctx.fillStyle = 'rgba(5,7,10,0.65)'; ctx.fillRect(x - 3, y - 3, S + 6, S + 6);
+    ctx.fillStyle = BLOCK_SWATCH[i]; ctx.fillRect(x, y, S, S);
+    ctx.strokeStyle = sel ? '#ffffff' : 'rgba(255,255,255,0.25)'; ctx.lineWidth = sel ? 3 : 1; ctx.strokeRect(x - 1.5, y - 1.5, S + 3, S + 3);
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillText(String(i), x + 4, y + 3);
+  }
+  const name = BLOCKS[blockSel], tw = ctx.measureText(name).width;
+  ctx.fillStyle = 'rgba(5,7,10,0.65)'; ctx.fillRect(innerWidth / 2 - tw / 2 - 8, y0 - 34, tw + 16, chh + 6);
+  ctx.fillStyle = '#ffffff'; ctx.fillText(name, innerWidth / 2 - tw / 2, y0 - 31);
+}
+
 const keys = {};
 addEventListener('keydown', e => {
   keys[e.code] = true;
+  if (/^Digit[1-9]$/.test(e.code)) blockSel = +e.code.slice(5);
   if (e.code === 'KeyG') glyphMode = (glyphMode + 1) % GLYPH_MODES.length;
   if (e.code === 'BracketLeft' || e.code === 'BracketRight') autoRS = false;
   if (e.code === 'BracketLeft') RS = Math.max(0.35, +(RS - 0.15).toFixed(2));
@@ -589,8 +860,11 @@ function update(dt) {
   if (keys.KeyW) { mx += fx; my += fy; } if (keys.KeyS) { mx -= fx; my -= fy; }
   if (keys.KeyD) { mx += rx; my += ry; } if (keys.KeyA) { mx -= rx; my -= ry; }
   const l = Math.hypot(mx, my);
+  player.moving = l > 0 || !grounded || !!hook;
+  if (hook) { updateHook(dt); standOn = 'grappling'; pz = fz + EYE; return; }
   if (l > 0) {
-    const sp = (keys.ShiftLeft || keys.ShiftRight ? 9 : 4.5) * dt / l;
+    const leg = injury.leg, canSprint = leg < 0.3;
+    const sp = ((keys.ShiftLeft || keys.ShiftRight) && canSprint ? 9 : 4.5) * (1 - 0.55 * leg) * dt / l;
     const nx = px + mx * sp, ny = py + my * sp, rad = 0.25;
     if (canStand(nx + Math.sign(mx) * rad, py)) px = nx;
     if (canStand(px, ny + Math.sign(my) * rad)) py = ny;
@@ -598,9 +872,9 @@ function update(dt) {
   surfaceAt(px, py, fz);
   if (grounded && keys.Space) { vz = 7.5; grounded = false; }
   vz -= 22 * dt; fz += vz * dt;
-  if (fz <= SG) { fz = SG; vz = 0; grounded = true; } else grounded = fz - SG < 0.05;
+  if (fz <= SG) { if (vz < -12) fallInjury(-vz); fz = SG; vz = 0; grounded = true; } else grounded = fz - SG < 0.05;
   if (fz + HEIGHT > SC) { fz = SC - HEIGHT; vz = Math.min(0, vz); }
-  standOn = standKind === 3 ? 'gate roof' : standKind === 2 ? 'gate floor (under arch)' : standKind === 1 ? 'stone' : 'ground';
+  standOn = standKind === 4 ? 'block' : standKind === 3 ? 'gate roof' : standKind === 2 ? 'gate floor (under arch)' : standKind === 1 ? 'stone' : 'ground';
   pz = fz + EYE;
 }
 
@@ -925,17 +1199,503 @@ function drawHud() {
   hudLines.length = 0;
 }
 
+// --- the snail -------------------------------------------------------------------
+// You are immortal, except for the snail. It always crawls straight at you, never stops,
+// climbs anything (walls, cliffs, glass) and eats through other blocks. If it touches you, you die.
+const SNAIL_SPEED = 0.35, SNAIL_SPAWN = 60, SNAIL_SCALE = 1.4, SNAIL_TOUCH = 0.7 * 1.4;
+const EAT_TIME = [0, 12, 3, 0, 8, 2, 1.5, 7, 4, 6];   // seconds per block id; 0 = can't eat (glass: it climbs instead)
+let snail = null;
+const game = { state: 'intro', time: 0, best: 0 };
+try { game.best = +localStorage.getItem('asciiGate.best') || 0; } catch (e) {}
+function blockAt(x, y, z) { const c = voxCell(x, y, z); return c ? vox[vIdx(...c)] : 0; }
+function snailTerrain(x, y, z) {                    // what the snail crawls on, ignoring blocks
+  const ix = Math.floor(x), iy = Math.floor(y);
+  if (ix < 0 || iy < 0 || ix >= N || iy >= N) return 0;
+  const i = iy * N + ix, k = kind[i];
+  if (k === 1) return sH[i];
+  if (k === 2) return z >= gRoof[i] - 0.5 ? gRoof[i] : gFloor[i];
+  return bilerp(x, y);                               // it crawls along river beds too
+}
+function snailGround(x, y, z) {                     // highest support at or just below its belly
+  let g = snailTerrain(x, y, z);
+  const c = voxCell(x, y, 0);
+  if (c) for (let k = 0; k < VZ; k++) { const top = VOX_Z + k + 1; if (top > z + 0.35) break; if (vox[vIdx(c[0], c[1], k)]) g = Math.max(g, top); }
+  return g;
+}
+// --- snail pathfinding ---------------------------------------------------------------
+// A* over map cells, where cost is crawl time measured in cells: flat ground 1 per cell (1.41 diagonal),
+// climbing costs the height gained, going down is nearly free, and blocks in the way cost their eating
+// time or the climb over them, whichever is quicker (glass can only be climbed).
+const PATH_PAD = 24, PATH_MAX = 110, REPATH_EVERY = 1.0;
+function blockChoice(x, y, g) {             // blocks at body height in this column: eat through, or climb over?
+  const c = voxCell(x, y, 0);
+  if (!c) return null;
+  let eat = 0, any = false, top = g;
+  for (const zz of [g + 0.3, g + 0.85]) {
+    const k = Math.floor(zz) - VOX_Z;
+    if (k < 0 || k >= VZ) continue;
+    const v = vox[vIdx(c[0], c[1], k)];
+    if (!v) continue;
+    if (any && Math.floor(g + 0.3) === Math.floor(g + 0.85)) break;   // same block counted once
+    any = true; eat += EAT_TIME[v] ? EAT_TIME[v] : Infinity;
+  }
+  if (!any) return null;
+  let k = Math.floor(g + 0.3) - VOX_Z; while (k < VZ && (vox[vIdx(c[0], c[1], k)] || k < Math.floor(g + 0.85) - VOX_Z)) k++;
+  top = VOX_Z + k;
+  const eatCost = eat * SNAIL_SPEED, climbCost = (top - g) * 1.2;
+  return { climb: climbCost < eatCost, top, cost: Math.min(eatCost, climbCost) };
+}
+let pathH, pathX, pathG, pathPar, pathClosed, pathW = 0;
+function cellInfo(ix, iy, out) {            // crawl height of a cell and the extra cost of entering it
+  const x = ix + 0.5, y = iy + 0.5;
+  const g = snailTerrain(x, y, -1e9);         // gate cells: the floor, under the arch
+  const ch = blockChoice(x, y, g);
+  out[0] = ch ? (ch.climb ? ch.top : g) : g; out[1] = ch ? (ch.climb ? 0 : ch.cost) : 0;
+}
+function findPath(sx, sy, gx, gy) {
+  const d = Math.hypot(gx - sx, gy - sy);
+  if (d > PATH_MAX) { gx = sx + (gx - sx) / d * PATH_MAX; gy = sy + (gy - sy) / d * PATH_MAX; }   // far away: head that way first
+  const x0 = Math.max(1, Math.floor(Math.min(sx, gx)) - PATH_PAD), y0 = Math.max(1, Math.floor(Math.min(sy, gy)) - PATH_PAD);
+  const x1 = Math.min(N - 2, Math.floor(Math.max(sx, gx)) + PATH_PAD), y1 = Math.min(N - 2, Math.floor(Math.max(sy, gy)) + PATH_PAD);
+  const W = x1 - x0 + 1, H = y1 - y0 + 1, n = W * H;
+  if (n > pathW) { pathW = n; pathH = new Float32Array(n * 2); pathG = new Float32Array(n); pathPar = new Int32Array(n); pathClosed = new Uint8Array(n); }
+  pathH.fill(NaN, 0, n * 2); pathG.fill(Infinity, 0, n); pathClosed.fill(0, 0, n);
+  const info = [0, 0];
+  const H_ = i => { if (pathH[i * 2] !== pathH[i * 2]) { cellInfo(x0 + i % W, y0 + (i / W | 0), info); pathH[i * 2] = info[0]; pathH[i * 2 + 1] = info[1]; } return pathH[i * 2]; };
+  const si = (Math.floor(sy) - y0) * W + (Math.floor(sx) - x0), gi = (Math.floor(gy) - y0) * W + (Math.floor(gx) - x0);
+  const gcx = Math.floor(gx) - x0, gcy = Math.floor(gy) - y0;
+  // binary heap of [f, index]
+  const heapF = [], heapI = [];
+  const push = (f, i) => { let k = heapF.length; heapF.push(f); heapI.push(i); while (k > 0) { const p = (k - 1) >> 1; if (heapF[p] <= f) break; heapF[k] = heapF[p]; heapI[k] = heapI[p]; k = p; } heapF[k] = f; heapI[k] = i; };
+  const pop = () => { const i = heapI[0], lf = heapF.pop(), li = heapI.pop(); if (heapF.length) { let k = 0; const L = heapF.length; for (;;) { let c = 2 * k + 1; if (c >= L) break; if (c + 1 < L && heapF[c + 1] < heapF[c]) c++; if (heapF[c] >= lf) break; heapF[k] = heapF[c]; heapI[k] = heapI[c]; k = c; } heapF[k] = lf; heapI[k] = li; } return i; };
+  pathG[si] = 0; pathPar[si] = -1; H_(si); push(0, si);
+  let best = si, bestH = Infinity, iters = 0;
+  while (heapF.length && iters++ < 60000) {
+    const i = pop();
+    if (pathClosed[i]) continue; pathClosed[i] = 1;
+    const cx = i % W, cy = i / W | 0, hr = Math.hypot(cx - gcx, cy - gcy);
+    if (hr < bestH) { bestH = hr; best = i; }
+    if (i === gi) break;
+    const hi = pathH[i * 2];
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = cx + dx, ny = cy + dy;
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const j = ny * W + nx; if (pathClosed[j]) continue;
+      const hj = H_(j), extra = pathH[j * 2 + 1];
+      if (extra === Infinity) continue;
+      const step = (dx && dy ? 1.414 : 1) + Math.max(0, hj - hi) + 0.15 * Math.max(0, hi - hj) + extra;
+      const ng = pathG[i] + step;
+      if (ng < pathG[j]) { pathG[j] = ng; pathPar[j] = i; push(ng + Math.hypot(nx - gcx, ny - gcy), j); }
+    }
+  }
+  const pts = [];
+  for (let i = best; i !== -1 && i !== si; i = pathPar[i]) pts.push([x0 + i % W + 0.5, y0 + (i / W | 0) + 0.5]);
+  return pts.reverse();
+}
+function snailTarget() {                    // the point the snail is crawling toward right now
+  const dPlayer = Math.hypot(px - snail.x, py - snail.y);
+  if (dPlayer < 2.5) return [px, py];
+  if (!snail.path || snail.repath <= 0 || Math.hypot(px - snail.goal[0], py - snail.goal[1]) > 3) {
+    snail.path = findPath(snail.x, snail.y, px, py); snail.goal = [px, py]; snail.repath = REPATH_EVERY; snail.wp = 0;
+  }
+  // skip waypoints already reached, then aim a couple of cells ahead so it doesn't zigzag cell to cell
+  while (snail.wp < snail.path.length - 1 && Math.hypot(snail.path[snail.wp][0] - snail.x, snail.path[snail.wp][1] - snail.y) < 0.7) snail.wp++;
+  if (!snail.path.length) return [px, py];
+  return snail.path[Math.min(snail.path.length - 1, snail.wp + (snail.climbing || snail.eatCell ? 0 : 1))];
+}
+
+function markTrail(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  if (!GLR || ix < 0 || iy < 0 || ix >= N || iy >= N || (snail.lastCell === iy * N + ix)) return;
+  snail.lastCell = iy * N + ix;
+  gl.bindTexture(gl.TEXTURE_2D, GLR.tex.tTrail);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, ix, iy, 1, 1, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([255]));
+}
+function clearTrail() {
+  if (!GLR) return;
+  gl.bindTexture(gl.TEXTURE_2D, GLR.tex.tTrail);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, N, N, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(N * N));
+}
+function spawnSnail() {
+  for (let tries = 0; tries < 40; tries++) {
+    const a = Math.random() * Math.PI * 2;
+    const x = Math.min(N - 8, Math.max(8, px + Math.cos(a) * SNAIL_SPAWN)), y = Math.min(N - 8, Math.max(8, py + Math.sin(a) * SNAIL_SPAWN));
+    const z = snailTerrain(x, y, 999);
+    if (z < WATER && tries < 39) continue;          // prefer starting on dry land
+    snail = { x, y, z, heading: a + Math.PI, eat: 0, lastCell: -1, climbing: false, pitch: 0, wallDist: 0, eatCell: null, eatProgress: 0, mouth: [x, y, z] };
+    return;
+  }
+}
+function updateSnail(dt) {
+  if (snail.stun > 0) { snail.stun -= dt; return; }       // knocked out by the boomerang
+  snail.repath = (snail.repath || 0) - dt;
+  const tgt = snailTarget();
+  const dx = tgt[0] - snail.x, dy = tgt[1] - snail.y, dist = Math.hypot(dx, dy);
+  if (dist < 0.05) return;
+  // turn smoothly toward you
+  let dh = Math.atan2(dy, dx) - snail.heading; dh -= Math.round(dh / (2 * Math.PI)) * 2 * Math.PI;
+  snail.heading += Math.max(-1.5 * dt, Math.min(1.5 * dt, dh));
+  const ux = dx / dist, uy = dy / dist, step = SNAIL_SPEED * dt;
+  const hx = Math.cos(snail.heading), hy = Math.sin(snail.heading);
+  snail.mouth = [snail.x + hx * 0.8 * SNAIL_SCALE, snail.y + hy * 0.8 * SNAIL_SCALE, snail.z + 0.35 * SNAIL_SCALE];
+  // tilt with the ground under it; nose up while climbing
+  const L = 0.6 * SNAIL_SCALE;
+  const slope = (snailTerrain(snail.x + hx * L, snail.y + hy * L, snail.z) - snailTerrain(snail.x - hx * L, snail.y - hy * L, snail.z)) / (2 * L);
+  const wantPitch = snail.climbing ? Math.PI / 2 : Math.max(-0.6, Math.min(0.6, Math.atan(slope)));
+  snail.pitch += (wantPitch - snail.pitch) * Math.min(1, dt * 4);
+  if (snail.climbing) {                       // how far ahead the wall face is, so the body can lie flat against it
+    let w = 0;
+    while (w < 1.2 * SNAIL_SCALE && !blockAt(snail.x + hx * w, snail.y + hy * w, snail.z + 0.05) &&
+           snailGround(snail.x + hx * w, snail.y + hy * w, snail.z) <= snail.z + 0.05) w += 0.04;
+    snail.wallDist = w;
+  }
+  // a block in the way at body height: eat it, or climb it if it's glass
+  const reach = 0.65 * SNAIL_SCALE, ax = snail.x + ux * reach, ay = snail.y + uy * reach;
+  let bz = snail.z + 0.3, ahead = blockAt(ax, ay, bz);
+  if (!ahead) { bz = snail.z + 0.85; ahead = blockAt(ax, ay, bz); }   // also at head height: it can't squeeze under
+  if (ahead) {
+    const choice = blockChoice(ax, ay, snail.climbing ? snail.z : snailTerrain(ax, ay, snail.z));
+    if (EAT_TIME[ahead] && !(choice && choice.climb)) {
+      const cell = voxCell(ax, ay, bz);
+      snail.eat += dt; snail.climbing = false; snail.eatCell = cell; snail.eatProgress = Math.min(1, snail.eat / EAT_TIME[ahead]);
+      snail.mouth = [ax, ay, bz];
+      spawnCrumbs(dt, ahead, ax, ay, bz);
+      if (snail.eat >= EAT_TIME[ahead]) { setBlock(cell, 0); snail.eat = 0; snail.eatCell = null; snail.eatProgress = 0; }
+    } else { snail.z += step; snail.climbing = true; snail.eatCell = null; snail.eatProgress = 0; }
+    return;
+  }
+  snail.eat = 0; snail.eatCell = null; snail.eatProgress = 0;
+  const nx = snail.x + ux * step, ny = snail.y + uy * step;
+  const g = Math.max(snailGround(nx, ny, snail.z), snailGround(nx + ux * 0.65 * SNAIL_SCALE, ny + uy * 0.65 * SNAIL_SCALE, snail.z));   // footing under its front half too
+  if (g > snail.z + 0.3) { snail.z = Math.min(g, snail.z + step); snail.climbing = true; return; }   // a wall or cliff: crawl up it
+  snail.climbing = false;
+  snail.x = nx; snail.y = ny;
+  snail.z = g < snail.z ? Math.max(g, snail.z - 6 * dt) : g;
+  markTrail(snail.x, snail.y);
+}
+// crumbs flicked off the block while it gnaws, drawn as small squares on the HUD layer
+const crumbs = [];
+function spawnCrumbs(dt, id, x, y, z) {
+  let n = dt * 30;
+  while (n > 0 && crumbs.length < 160) {
+    if (n < 1 && Math.random() > n) break;
+    n--;
+    const a = Math.random() * Math.PI * 2, sp = 0.6 + Math.random() * 1.2;
+    crumbs.push({ x: x + (Math.random() - 0.5) * 0.3, y: y + (Math.random() - 0.5) * 0.3, z, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, vz: 1 + Math.random() * 2,
+                  life: 0.6 + Math.random() * 0.6, col: BLOCK_SWATCH[id], s: 0.03 + Math.random() * 0.04 });
+  }
+}
+function updateCrumbs(dt) {
+  for (let i = crumbs.length - 1; i >= 0; i--) {
+    const c = crumbs[i];
+    c.vz -= 12 * dt; c.x += c.vx * dt; c.y += c.vy * dt; c.z += c.vz * dt; c.life -= dt;
+    const g = snailGround(c.x, c.y, c.z + 0.1);
+    if (c.z < g) { c.z = g; c.vz *= -0.25; c.vx *= 0.5; c.vy *= 0.5; }
+    if (c.life <= 0) crumbs.splice(i, 1);
+  }
+}
+function drawCrumbs() {
+  if (!crumbs.length) return;
+  const cp = Math.cos(pitch), f = [Math.cos(yaw) * cp, Math.sin(yaw) * cp, Math.sin(pitch)], r = [-Math.sin(yaw), Math.cos(yaw), 0];
+  const u = [f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]], aspect = innerHeight / innerWidth;
+  for (const c of crumbs) {
+    const d = [c.x - px, c.y - py, c.z - pz], zc = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+    if (zc < 0.2) continue;
+    const nx = (d[0] * r[0] + d[1] * r[1]) / (zc * TANH), ny = (d[0] * u[0] + d[1] * u[1] + d[2] * u[2]) / (zc * TANH * aspect);
+    const sx = (nx + 1) / 2 * innerWidth, sy = (1 - ny) / 2 * innerHeight, sz = Math.max(1.5, c.s / zc * innerWidth / 2 / TANH);
+    ctx.globalAlpha = Math.min(1, c.life * 3); ctx.fillStyle = c.col; ctx.fillRect(sx - sz / 2, sy - sz / 2, sz, sz);
+  }
+  ctx.globalAlpha = 1;
+}
+let nextCrunch = 0;
+function crunchTick(dist) {
+  if (!AC || !snail.eatCell || dist > 30 || game.state !== 'run') return;
+  const now = AC.currentTime; if (now < nextCrunch) return;
+  nextCrunch = now + 0.12 + Math.random() * 0.12;
+  const n = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain(), v = 0.22 * (1 - dist / 30);
+  n.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = 1800 + Math.random() * 1800; f.Q.value = 1.5;
+  g.gain.setValueAtTime(v, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+  n.connect(f).connect(g).connect(AC.destination); n.start(now); n.stop(now + 0.07);
+}
+function clearBuilds() {                     // death wipes every placed block; the castle and terrain aren't blocks, so they stay
+  vox.fill(0);
+  if (GLR) {
+    gl.bindTexture(gl.TEXTURE_3D, GLR.tVox);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VX, VY, VZ, gl.RED_INTEGER, gl.UNSIGNED_BYTE, vox);
+  }
+  crumbs.length = 0; target = null;
+}
+function snailTouches() {
+  return Math.hypot(px - snail.x, py - snail.y) < SNAIL_TOUCH + 0.25 && fz < snail.z + 0.95 && fz + HEIGHT > snail.z;
+}
+// --- core loop: teleport, injuries, grappling hook, boomerang ---------------------------
+// The snail never lets you get away: after you've been more than 30 m from it for a while,
+// it reappears 20-30 m from you, out of sight, with a sound and a slime ripple as the tell.
+const TELEPORT_RANGE = 30, TELEPORT_AFTER = [60, 90];
+let farTime = 0, teleportAt = TELEPORT_AFTER[0] + Math.random() * (TELEPORT_AFTER[1] - TELEPORT_AFTER[0]);
+function lineOfSight(x0, y0, z0, x1, y1, z1) {
+  const d = Math.hypot(x1 - x0, y1 - y0, z1 - z0), n = Math.ceil(d / 0.35);
+  for (let i = 1; i < n; i++) {
+    const t = i / n, x = x0 + (x1 - x0) * t, y = y0 + (y1 - y0) * t, z = z0 + (z1 - z0) * t;
+    if (worldSolid(x, y, z) || blockAt(x, y, z)) return false;
+  }
+  return true;
+}
+function teleportSnail() {
+  let best = null;
+  for (let i = 0; i < 48; i++) {
+    const a = Math.random() * Math.PI * 2, r = 20 + Math.random() * 10;
+    const x = Math.min(N - 8, Math.max(8, px + Math.cos(a) * r)), y = Math.min(N - 8, Math.max(8, py + Math.sin(a) * r));
+    const z = snailTerrain(x, y, -1e9);
+    if (z < WATER - 0.5) continue;
+    const behind = Math.cos(a - yaw) < -0.2, hidden = !lineOfSight(px, py, pz, x, y, z + 0.5);
+    const score = (hidden ? 2 : 0) + (behind ? 1 : 0) + Math.random() * 0.5;
+    if (!best || score > best.score) best = { x, y, z, score };
+  }
+  if (!best) return;
+  Object.assign(snail, { x: best.x, y: best.y, z: best.z, path: null, eat: 0, eatCell: null, eatProgress: 0, climbing: false, pitch: 0 });
+  snail.heading = Math.atan2(py - best.y, px - best.x);
+  for (let k = 0; k < 14; k++) {                          // slime ripple: a ring of fresh trail where it lands
+    const a = k / 14 * Math.PI * 2; snail.lastCell = -1; markTrail(best.x + Math.cos(a) * 1.6, best.y + Math.sin(a) * 1.6);
+  }
+  snail.lastCell = -1; markTrail(best.x, best.y);
+  teleportSound(Math.hypot(px - best.x, py - best.y));
+  teleportFlash = 1.5;
+}
+let teleportFlash = 0;
+function updateTeleport(dt, dist) {
+  if (dist > TELEPORT_RANGE) farTime += dt; else farTime = 0;
+  if (farTime > teleportAt) { teleportSnail(); farTime = 0; teleportAt = TELEPORT_AFTER[0] + Math.random() * (TELEPORT_AFTER[1] - TELEPORT_AFTER[0]); }
+  teleportFlash = Math.max(0, teleportFlash - dt);
+}
+
+// Injuries: the curse means you can't die, but you can be hurt. Injuries heal only while you stand still.
+const player = { moving: false, stillFor: 0 };
+const injury = { leg: 0, arm: 0 };
+const HEAL_RATE = 0.07, HEAL_DELAY = 1.0;
+function fallInjury(speed) {
+  injury.leg = Math.min(1, injury.leg + (speed - 12) / 10);
+  if (speed > 21) injury.arm = Math.min(1, injury.arm + (speed - 21) / 8);
+  hurtFlash = 0.6;
+}
+let hurtFlash = 0;
+function updateInjuries(dt) {
+  player.stillFor = player.moving ? 0 : player.stillFor + dt;
+  if (player.stillFor > HEAL_DELAY) { injury.leg = Math.max(0, injury.leg - HEAL_RATE * dt); injury.arm = Math.max(0, injury.arm - HEAL_RATE * dt); }
+  hurtFlash = Math.max(0, hurtFlash - dt);
+}
+const armBroken = () => injury.arm >= 0.5;
+
+// Grappling hook (F): fire at what you're looking at within 40 m, get pulled to it, F or Space lets go.
+let hook = null;
+const HOOK_RANGE = 40, HOOK_SPEED = 16;
+function aimDir() { const cp = Math.cos(pitch); return [Math.cos(yaw) * cp, Math.sin(yaw) * cp, Math.sin(pitch)]; }
+function fireHook() {
+  if (armBroken()) { flashMsg('Your arm is broken: stand still to heal'); return; }
+  const [dx, dy, dz] = aimDir();
+  for (let t = 0.5; t < HOOK_RANGE; t += 0.1) {
+    const x = px + dx * t, y = py + dy * t, z = pz + dz * t;
+    if (worldSolid(x, y, z) || blockAt(x, y, z)) { hook = { x: x - dx * 0.3, y: y - dy * 0.3, z: z - dz * 0.3, t: 0 }; vz = 0; return; }
+  }
+  flashMsg('Nothing to hook within 40 m');
+}
+function updateHook(dt) {
+  hook.t += dt; vz = 0;
+  if (hook.hanging) return;                                 // dangling at the anchor until Space (jump off) or F (let go)
+  const ex = hook.x - px, ey = hook.y - py, ez = hook.z - (fz + 1.0), d = Math.hypot(ex, ey, ez);
+  if (d < 1.2) { hook.hanging = true; return; }
+  if (hook.t > 5) { hook = null; return; }
+  const step = Math.min(d, HOOK_SPEED * dt), nx = px + ex / d * step, ny = py + ey / d * step, nz = fz + ez / d * step;
+  surfaceAt(nx, ny, nz);
+  if (SG - nz > STEP || SC - Math.max(SG, nz) < HEIGHT) {
+    // a wall between you and the anchor: if the anchor is above, the rope drags you up the face; otherwise let go
+    if (ez > 0.2) { const up = Math.min(ez, HOOK_SPEED * dt); surfaceAt(px, py, fz + up); if (SC - (fz + up) >= HEIGHT) { fz += up; return; } }
+    hook.hanging = true; return;                            // pressed against the wall at the anchor's height: hang there
+  }
+  px = nx; py = ny; fz = Math.max(nz, SG); vz = ez / d * HOOK_SPEED;
+}
+
+// Boomerang (Q): flies out about 22 m and comes back. It stuns the snail for 3 s (once every 20 s).
+let boom = null, snailStunReady = 0;
+const BOOM_OUT = 0.9, BOOM_SPEED = 26;
+function throwBoomerang() {
+  if (armBroken()) { flashMsg('Your arm is broken: stand still to heal'); return; }
+  if (boom) return;
+  const [dx, dy, dz] = aimDir();
+  boom = { x: px + dx * 0.6, y: py + dy * 0.6, z: pz - 0.2, vx: dx * BOOM_SPEED, vy: dy * BOOM_SPEED, vz: dz * BOOM_SPEED, t: 0, back: false, spin: 0 };
+}
+function updateBoomerang(dt) {
+  snailStunReady = Math.max(0, snailStunReady - dt);
+  if (!boom) return;
+  boom.t += dt; boom.spin += dt * 25;
+  if (!boom.back && boom.t > BOOM_OUT) boom.back = true;
+  if (boom.back) {                                          // home back to the player
+    const ex = px - boom.x, ey = py - boom.y, ez = pz - 0.3 - boom.z, d = Math.hypot(ex, ey, ez);
+    if (d < 0.8) { boom = null; return; }
+    boom.vx = ex / d * BOOM_SPEED; boom.vy = ey / d * BOOM_SPEED; boom.vz = ez / d * BOOM_SPEED;
+  }
+  boom.x += boom.vx * dt; boom.y += boom.vy * dt; boom.z += boom.vz * dt;
+  if (!boom.back && (worldSolid(boom.x, boom.y, boom.z) || blockAt(boom.x, boom.y, boom.z))) boom.back = true;
+  if (Math.hypot(boom.x - snail.x, boom.y - snail.y) < 1.1 && boom.z > snail.z - 0.2 && boom.z < snail.z + 1.4) {
+    if (snailStunReady <= 0) { snail.stun = 3; snailStunReady = 20; flashMsg('Snail stunned'); stunSound(); }
+    boom.back = true;
+  }
+}
+let msg = '', msgT = 0;
+function flashMsg(m) { msg = m; msgT = 2.2; }
+
+function project(x, y, z) {                       // world point -> screen, matching the GPU camera
+  const cp = Math.cos(pitch), f = [Math.cos(yaw) * cp, Math.sin(yaw) * cp, Math.sin(pitch)], r = [-Math.sin(yaw), Math.cos(yaw), 0];
+  const u = [f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]], aspect = innerHeight / innerWidth;
+  const d = [x - px, y - py, z - pz], zc = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+  if (zc < 0.15) return null;
+  const nx = (d[0] * r[0] + d[1] * r[1]) / (zc * TANH), ny = (d[0] * u[0] + d[1] * u[1] + d[2] * u[2]) / (zc * TANH * aspect);
+  return [(nx + 1) / 2 * innerWidth, (1 - ny) / 2 * innerHeight, innerWidth / 2 / TANH / zc];
+}
+function drawCoreUI() {
+  // grappling rope from the bottom of the screen to the anchor
+  if (hook) {
+    const a = project(hook.x, hook.y, hook.z);
+    if (a) { ctx.strokeStyle = '#d8c9a8'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(innerWidth * 0.62, innerHeight); ctx.lineTo(a[0], a[1]); ctx.stroke();
+             ctx.fillStyle = '#9aa0a6'; ctx.fillRect(a[0] - 4, a[1] - 4, 8, 8); }
+  }
+  // boomerang: a spinning wooden V
+  if (boom) {
+    const b = project(boom.x, boom.y, boom.z);
+    if (b) {
+      const sz = Math.max(6, 0.35 * b[2]);
+      ctx.save(); ctx.translate(b[0], b[1]); ctx.rotate(boom.spin);
+      ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = Math.max(2, sz * 0.22); ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-sz, -sz * 0.4); ctx.lineTo(0, sz * 0.35); ctx.lineTo(sz, -sz * 0.4); ctx.stroke(); ctx.restore();
+    }
+  }
+  // injuries + healing hint, bottom left above the help line
+  const lines = [];
+  if (injury.leg > 0.01) lines.push(`sprained leg ${Math.round(injury.leg * 100)}%${injury.leg >= 0.3 ? ' (no sprint)' : ''}`);
+  if (injury.arm > 0.01) lines.push(`${armBroken() ? 'broken' : 'bruised'} arm ${Math.round(injury.arm * 100)}%${armBroken() ? ' (no hook or boomerang)' : ''}`);
+  ctx.font = FONT(); ctx.textBaseline = 'top'; ctx.textAlign = 'left';
+  if (lines.length) {
+    lines.push(player.stillFor > HEAL_DELAY ? 'healing...' : 'stand still to heal');
+    lines.forEach((t, i) => { const y = innerHeight - chh * (lines.length - i + 2) - 70; const w = ctx.measureText(t).width;
+      ctx.fillStyle = 'rgba(5,7,10,0.6)'; ctx.fillRect(10, y - 2, w + 12, chh + 4); ctx.fillStyle = i === lines.length - 1 ? '#7dff9a' : '#ff8a7a'; ctx.fillText(t, 16, y); });
+  }
+  if (hurtFlash > 0) { ctx.fillStyle = `rgba(200,30,20,${hurtFlash * 0.4})`; ctx.fillRect(0, 0, innerWidth, innerHeight); }
+  if (teleportFlash > 0) { ctx.fillStyle = `rgba(160,200,255,${teleportFlash * 0.12})`; ctx.fillRect(0, 0, innerWidth, innerHeight); }
+  if (msgT > 0) { ctx.textAlign = 'center'; const w = ctx.measureText(msg).width; ctx.fillStyle = 'rgba(5,7,10,0.65)'; ctx.fillRect(innerWidth / 2 - w / 2 - 10, innerHeight * 0.62, w + 20, chh + 8); ctx.fillStyle = '#ffffff'; ctx.fillText(msg, innerWidth / 2, innerHeight * 0.62 + 4); ctx.textAlign = 'left'; }
+  // crosshair
+  ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.fillRect(innerWidth / 2 - 1, innerHeight / 2 - 7, 2, 14); ctx.fillRect(innerWidth / 2 - 7, innerHeight / 2 - 1, 14, 2);
+}
+addEventListener('keydown', e => {
+  if (game.state === 'dead') return;
+  if (e.code === 'KeyF') { if (hook) { hook = null; vz = 0; } else fireHook(); }
+  if (e.code === 'KeyQ') throwBoomerang();
+  if (e.code === 'Space' && hook) { hook = null; vz = 7.5; }   // jump off: enough to clear a ledge right above
+});
+
+function startRun() {
+  px = C + 0.5; py = C + 45; surfaceAt(px, py, 99); fz = SG; vz = 0;
+  spawnSnail(); clearTrail(); game.time = 0; game.state = 'run';
+  injury.leg = injury.arm = 0; hook = null; boom = null; farTime = 0; snailStunReady = 0;
+}
+spawnSnail();
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === cv) { audioInit(); if (game.state === 'intro') game.state = 'run'; }
+});
+addEventListener('keydown', e => { if (e.code === 'KeyR' && game.state === 'dead') startRun(); });
+
+// Proximity sound, made in the browser: a heartbeat thump that speeds up and grows louder as it nears,
+// with a wet squelch when it's very close.
+let AC = null, nextBeat = 0, noiseBuf = null;
+function audioInit() {
+  if (AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.3, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch (e) { AC = null; }
+}
+function audioTick(dist) {
+  if (!AC || game.state !== 'run') return;
+  const vol = Math.max(0, 1 - dist / 15);   // only when it's close: you feel it, you don't read it
+  const now = AC.currentTime;
+  if (vol <= 0 || now < nextBeat) return;
+  nextBeat = now + 0.35 + Math.min(1, dist / 15) * 1.1;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.frequency.setValueAtTime(72, now); o.frequency.exponentialRampToValueAtTime(42, now + 0.18);
+  g.gain.setValueAtTime(0.0001, now); g.gain.linearRampToValueAtTime(0.55 * vol, now + 0.01); g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+  o.connect(g).connect(AC.destination); o.start(now); o.stop(now + 0.3);
+  if (dist < 12) {
+    const n = AC.createBufferSource(), f = AC.createBiquadFilter(), ng = AC.createGain();
+    n.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.setValueAtTime(1400, now); f.frequency.exponentialRampToValueAtTime(500, now + 0.2); f.Q.value = 3;
+    ng.gain.setValueAtTime(0.0001, now + 0.12); ng.gain.linearRampToValueAtTime(0.25 * (1 - dist / 12), now + 0.16); ng.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    n.connect(f).connect(ng).connect(AC.destination); n.start(now + 0.12); n.stop(now + 0.36);
+  }
+}
+function teleportSound(dist) {                   // a low, wet swell from where it reappears
+  if (!AC) return;
+  const now = AC.currentTime, o = AC.createOscillator(), g = AC.createGain(), v = 0.35 * Math.max(0.3, 1 - dist / 40);
+  o.type = 'sine'; o.frequency.setValueAtTime(220, now); o.frequency.exponentialRampToValueAtTime(55, now + 1.2);
+  g.gain.setValueAtTime(0.0001, now); g.gain.linearRampToValueAtTime(v, now + 0.25); g.gain.exponentialRampToValueAtTime(0.001, now + 1.4);
+  o.connect(g).connect(AC.destination); o.start(now); o.stop(now + 1.5);
+}
+function stunSound() {
+  if (!AC) return;
+  const now = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'triangle'; o.frequency.setValueAtTime(900, now); o.frequency.exponentialRampToValueAtTime(300, now + 0.3);
+  g.gain.setValueAtTime(0.2, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+  o.connect(g).connect(AC.destination); o.start(now); o.stop(now + 0.4);
+}
+const mmss = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function drawSnailUI(dist) {
+  // compass arrow under the status line: points at the snail relative to where you face
+  const rel = Math.atan2(snail.y - py, snail.x - px) - yaw, cx = innerWidth / 2, cy = chh + 46, near = false;   // direction only, never distance
+  ctx.save(); ctx.translate(cx, cy);
+  ctx.fillStyle = 'rgba(5,7,10,0.6)'; ctx.beginPath(); ctx.arc(0, 0, 30, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(rel); ctx.fillStyle = near ? '#ff5a4a' : '#ffcc66';
+  ctx.beginPath(); ctx.moveTo(0, -22); ctx.lineTo(10, 8); ctx.lineTo(0, 2); ctx.lineTo(-10, 8); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.font = FONT(); ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  const info = `${snail.stun > 0 ? 'snail stunned   ' : ''}survived ${mmss(game.time)}   best ${mmss(game.best)}`;
+  const w = ctx.measureText(info).width;
+  ctx.fillStyle = 'rgba(5,7,10,0.6)'; ctx.fillRect(cx - w / 2 - 8, cy + 36, w + 16, chh + 6);
+  ctx.fillStyle = near ? '#ff8a7a' : '#f3f1ea'; ctx.fillText(info, cx, cy + 39);
+  // intro and death screens
+  const big = (lines) => {
+    ctx.fillStyle = 'rgba(5,7,10,0.55)'; ctx.fillRect(0, innerHeight / 2 - 90, innerWidth, 180);
+    lines.forEach(([txt, size, col], i) => { ctx.font = `600 ${size}px -apple-system, "Helvetica Neue", sans-serif`; ctx.fillStyle = col; ctx.fillText(txt, cx, innerHeight / 2 - 70 + i * 56); });
+  };
+  if (game.state === 'intro') big([['You are immortal.', 40, '#ffffff'], ['Except for the snail. If it touches you, you die.', 26, '#ffcc66'], ['Click to begin', 22, '#cfd6e0']]);
+  if (game.state === 'dead') big([['The snail got you.', 40, '#ff8a7a'], [`You survived ${mmss(game.time)}  ·  best ${mmss(game.best)}`, 26, '#ffffff'], ['Everything you built is gone. Press R to run again.', 22, '#cfd6e0']]);
+  ctx.textAlign = 'left';
+}
+
 let last = performance.now(), fps = 60;
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now; T += dt;
   fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
-  update(dt);
-  if (useGL) { adaptRS(dt); renderGL(); } else present(dt);
+  if (game.state !== 'dead') update(dt);
+  if (game.state === 'run') {
+    game.time += dt; updateSnail(dt); updateInjuries(dt); updateBoomerang(dt);
+    updateTeleport(dt, Math.hypot(px - snail.x, py - snail.y));
+    msgT = Math.max(0, msgT - dt);
+    if (snailTouches()) {
+      game.state = 'dead'; clearBuilds();
+      if (game.time > game.best) { game.best = game.time; try { localStorage.setItem('asciiGate.best', String(game.best)); } catch (e) {} }
+      if (document.exitPointerLock) document.exitPointerLock();
+    }
+  }
+  const sdist = Math.hypot(px - snail.x, py - snail.y);
+  audioTick(sdist); crunchTick(sdist); updateCrumbs(dt);
+  if (useGL) { pickTarget(); adaptRS(dt); renderGL(); } else present(dt);
   const mode = useGL ? `gpu ${Math.round(RS * 100)}%${autoRS ? ' auto' : ''} glyphs ${['off', 'subtle', 'strong'][glyphMode]}`
              : refining ? `idle ${level}x ${samples}/${MAX_SAMPLES}` : `moving ${level}x${glError ? ' (no webgl2)' : ''}`;
-  hud(` ASCII GATE  ${fps.toFixed(0)}fps  x${px.toFixed(1)} y${py.toFixed(1)} z${fz.toFixed(1)}  on: ${standOn}  [${mode}] `, 0, 235, 235, 235);
-  hud(` click: mouse look | WASD move | SHIFT run | SPACE jump | arrows look | G glyphs | [ ] render scale `, rows - 1, 170, 170, 170);
-  if (useGL) { ctx.clearRect(0, 0, innerWidth, innerHeight); drawHud(); } else draw();
+  hud(` ASCII GATE  ${fps.toFixed(0)}fps  x${px.toFixed(1)} y${py.toFixed(1)} z${fz.toFixed(1)}  on: ${standOn}  [${mode}]${useGL ? `  block: ${blockSel} ${BLOCKS[blockSel]}` : ''} `, 0, 235, 235, 235);
+  hud(` click: look | WASD move | SHIFT run | SPACE jump | G glyphs | [ ] scale${useGL ? ' | LMB break | RMB place | 1-9 / wheel block | F hook | Q boomerang' : ''} `, rows - 1, 170, 170, 170);
+  if (useGL) { ctx.clearRect(0, 0, innerWidth, innerHeight); drawHud(); drawHotbar(); } else draw();
+  drawCrumbs();
+  drawCoreUI();
+  drawSnailUI(sdist);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

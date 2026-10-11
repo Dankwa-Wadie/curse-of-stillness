@@ -1,0 +1,1 @@
+This castle is one 49 KB HTML file, every byte plain ASCII. It started as a text renderer that tracked open row-spans per screen column so you could see through the gate's arch. It ended as a WebGL2 ray marcher with mortar between every brick, plus a G key that brings the ASCII back.

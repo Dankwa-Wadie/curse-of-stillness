@@ -1,0 +1,1085 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ASCII Nuketown</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070a; overflow: hidden; }
+  canvas { display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; }
+  #g { cursor: crosshair; }
+  #h { pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="g"></canvas>
+<canvas id="h"></canvas>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Nuketown as it is in CODM today (the BO6 remaster, added in Season 7: Terminated),
+// as an ASCII-styled first-person walkable map. The layout is traced from the BO6
+// minimap (14 minimap px = 1 m): a bow-tie shaped play space, the street down the
+// middle, and the green and yellow houses on wings angled ~20 and ~12 degrees.
+// The world is a 0.25 m voxel grid, so houses get real interiors, stairs and decks.
+// A WebGL2 shader marches rays through the grid per pixel (sun shadows, procedural
+// siding/shingle/brick/plank textures, clouds), then an optional ASCII glyph
+// overlay (G: off/subtle/strong) is applied, the same way the ASCII Gate does it.
+// ---------------------------------------------------------------------------
+const VS = 0.25, MW = 86, MD = 50, MH = 13, W = MW / VS, H = MH / VS, D = MD / VS;
+
+// --- materials -----------------------------------------------------------------
+const M = {
+  grass: 1, asphalt: 2, concrete: 3, green: 4, yellow: 5, trim: 6, roof: 7, brick: 8, wood: 9,
+  fence: 10, bus: 11, red: 12, olive: 13, tire: 14, manq: 15, leaf: 16, trunk: 17, sand: 18,
+  blue: 19, metal: 20, line: 21, sign: 22, silver: 23, cream: 24, glass: 25, couch: 26, crate: 27,
+  barrier: 28, lamp: 29, hedge: 30, white: 31, stone: 32, brown: 33, pickup: 34, chain: 35, sandbag: 36, gdoor: 37, signText: 38, busText: 39,
+};
+const PAL = [
+  [0, 0, 0], [.33, .55, .2], [.19, .19, .21], [.66, .64, .6], [.56, .8, .56], [.93, .76, .26],
+  [.94, .93, .88], [.36, .37, .4], [.62, .27, .2], [.58, .42, .26], [.5, .36, .24], [.97, .72, .12],
+  [.74, .13, .11], [.3, .36, .2], [.06, .06, .07], [.9, .78, .62], [.26, .5, .2], [.4, .28, .16],
+  [.82, .7, .52], [.18, .42, .75], [.55, .57, .6], [.95, .85, .3], [.27, .07, .06], [.78, .8, .82],
+  [.88, .84, .74], [.24, .36, .46], [.66, .3, .4], [.7, .55, .32], [.9, .35, .15], [1, .95, .7],
+  [.22, .42, .17], [.98, .98, .97], [.56, .53, .48], [.45, .28, .16], [.33, .52, .3], [.6, .62, .64],
+  [.66, .6, .45], [.2, .21, .22], [.27, .07, .06], [.88, .32, .06],
+];
+
+// --- placement frames -----------------------------------------------------------
+// Everything is authored in a local (u, v) frame: origin at a minimap pixel, rotated
+// by an angle. box() fills every voxel whose centre falls inside the local box.
+const PX = (x, y) => [x / 14 + 3, y / 14 + 4];
+let F = { ox: 0, oz: 0, c: 1, s: 0 };
+function place(px, py, deg) { const [x, z] = PX(px, py), a = deg * Math.PI / 180; F = { ox: x, oz: z, c: Math.cos(a), s: Math.sin(a) }; }
+function worldFrame() { F = { ox: 0, oz: 0, c: 1, s: 0 }; }
+const toW = (u, v, f = F) => [f.ox + u * f.c - v * f.s, f.oz + u * f.s + v * f.c];
+const toL = (x, z, f = F) => { const dx = x - f.ox, dz = z - f.oz; return [dx * f.c + dz * f.s, -dx * f.s + dz * f.c]; };
+const V = m => Math.round(m / VS);
+
+// --- voxel volumes ------------------------------------------------------------------
+// The world is a set of voxel grids, each aligned with what it holds: one for the ground and
+// street, one per house wing, one per vehicle, angled shed and fence run. Inside its own grid
+// every wall is axis-aligned, so it renders perfectly flat with crisp edges at any angle.
+const vols = [];
+function makeVol(f, u0, v0, u1, v1, yTop) {
+  const w = Math.ceil((u1 - u0) / VS), h = Math.ceil(yTop / VS), d = Math.ceil((v1 - v0) / VS);
+  const [ox, oz] = toW(u0, v0, f);
+  const v = { ox, oz, c: f.c, s: f.s, w, h, d, data: new Uint8Array(w * h * d) };
+  const cs = [[0, 0], [w * VS, 0], [0, d * VS], [w * VS, d * VS]].map(([a, b]) => toW(a, b, v));
+  v.x0 = Math.min(...cs.map(c => c[0])); v.x1 = Math.max(...cs.map(c => c[0]));
+  v.z0 = Math.min(...cs.map(c => c[1])); v.z1 = Math.max(...cs.map(c => c[1]));
+  vols.push(v); return v;
+}
+const GV = makeVol({ ox: 0, oz: 0, c: 1, s: 0 }, 0, 0, MW, MD, MH);   // ground, street and everything axis-aligned
+let CV = GV;
+function beginVol(px, py, deg, u0, v0, u1, v1, yTop) { place(px, py, deg); CV = makeVol(F, u0, v0, u1, v1, yTop); }
+function endVol() { CV = GV; worldFrame(); }
+function setV(x, y, z, m, vol = CV) { if (x >= 0 && y >= 0 && z >= 0 && x < vol.w && y < vol.h && z < vol.d) vol.data[x + vol.w * (y + vol.h * z)] = m; }
+function volGet(vol, x, y, z) { return x >= 0 && y >= 0 && z >= 0 && x < vol.w && y < vol.h && z < vol.d ? vol.data[x + vol.w * (y + vol.h * z)] : 0; }
+function solidAt(x, y, z) {                                   // world-space test across all volumes
+  if (y < 0 || x < 0 || z < 0 || x >= MW || z >= MD) return 1;
+  for (const v of vols) {
+    if (x < v.x0 || x > v.x1 || z < v.z0 || z > v.z1) continue;
+    const [lu, lv] = toL(x, z, v), m = volGet(v, Math.floor(lu / VS), Math.floor(y / VS), Math.floor(lv / VS));
+    if (m) return m;
+  }
+  return 0;
+}
+const getV = (ix, iy, iz) => solidAt((ix + 0.5) * VS, (iy + 0.5) * VS, (iz + 0.5) * VS);
+function box(u0, y0, v0, u1, y1, v1, m) {                     // fill voxels of the current volume inside a box of frame F
+  const thin = (a, b) => b - a < VS ? [(a + b) / 2 - VS / 2, (a + b) / 2 + VS / 2] : [a, b];   // thin parts keep one voxel
+  [u0, u1] = thin(u0, u1); [v0, v1] = thin(v0, v1); [y0, y1] = thin(y0, y1);
+  const vol = CV, ls = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(([u, v]) => toL(...toW(u, v), vol));
+  const i0 = Math.max(0, Math.floor(Math.min(...ls.map(l => l[0])) / VS - 1)), i1 = Math.min(vol.w - 1, Math.ceil(Math.max(...ls.map(l => l[0])) / VS));
+  const k0 = Math.max(0, Math.floor(Math.min(...ls.map(l => l[1])) / VS - 1)), k1 = Math.min(vol.d - 1, Math.ceil(Math.max(...ls.map(l => l[1])) / VS));
+  const iy0 = Math.max(0, V(y0)), iy1 = Math.min(vol.h, V(y1));
+  for (let k = k0; k <= k1; k++) for (let i = i0; i <= i1; i++) {
+    const [u, v] = toL(...toW((i + 0.5) * VS, (k + 0.5) * VS, vol));
+    if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+    for (let y = iy0; y < iy1; y++) vol.data[i + vol.w * (y + vol.h * k)] = m;
+  }
+}
+const cut = (u0, y0, v0, u1, y1, v1) => box(u0, y0, v0, u1, y1, v1, 0);
+const G0 = 0.25;                                             // ground surface height
+
+// --- play-space boundary (bow tie, traced from the minimap) -----------------------
+const BOUND = [[100, 80], [370, 170], [440, 135], [520, 100], [560, 102], [660, 135], [700, 140], [980, 95], [1030, 220],
+  [1110, 225], [1120, 380], [720, 470], [650, 475], [640, 580], [470, 580], [460, 480], [390, 465], [0, 380], [0, 185], [20, 180]]
+  .map(([x, y]) => PX(x, y));
+function inPoly(x, z, poly = BOUND) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i], [xj, zj] = poly[j];
+    if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+// street centreline, as x at a given z
+const ROAD = [[545, 60], [560, 260], [555, 450], [558, 620]].map(([x, y]) => PX(x, y));
+function roadX(z) {
+  for (let i = 0; i < ROAD.length - 1; i++) {
+    const [x0, z0] = ROAD[i], [x1, z1] = ROAD[i + 1];
+    if (z <= z1 || i === ROAD.length - 2) return x0 + (x1 - x0) * Math.min(1, Math.max(0, (z - z0) / (z1 - z0)));
+  }
+}
+
+// --- small builders (local coords, centred where noted) --------------------------
+function mannequin(u, v, y = G0) {
+  box(u, y, v, u + 0.5, y + 0.9, v + 0.25, M.manq);
+  box(u - 0.15, y + 0.9, v - 0.05, u + 0.65, y + 1.5, v + 0.3, M.manq);
+  box(u + 0.1, y + 1.5, v, u + 0.4, y + 1.85, v + 0.25, M.manq);
+}
+function tree(u, v, h = 4.5, r = 1.8) {
+  box(u - 0.2, G0, v - 0.2, u + 0.2, h, v + 0.2, M.trunk);
+  box(u - r, h - 1.2, v - r, u + r, h + 0.4, v + r, M.leaf);
+  box(u - r * 0.65, h + 0.4, v - r * 0.65, u + r * 0.65, h + 1.3, v + r * 0.65, M.leaf);
+}
+function bush(u, v, r = 0.7) { box(u - r, G0, v - r, u + r, G0 + r * 1.3, v + r, M.hedge); }
+// --- vehicle toolkit (local frame: u = forward, v = across, centred) ---------------
+function rbox(u0, y0, v0, u1, y1, v1, m, r = 0.3, ru = r) {  // box with rounded top edges
+  for (let y = y0; y < y1 - 1e-6; y += VS) {
+    const d = Math.max(0, y + VS / 2 - (y1 - r)), du = Math.max(0, y + VS / 2 - (y1 - ru));
+    const iv = r > 0 ? r - Math.sqrt(Math.max(0, r * r - d * d)) : 0, iu = ru > 0 ? ru - Math.sqrt(Math.max(0, ru * ru - du * du)) : 0;
+    box(u0 + iu, y, v0 + iv, u1 - iu, Math.min(y + VS, y1), v1 - iv, m);
+  }
+}
+function cyl(uc, yc, r, v0, v1, m) {                         // disc / cylinder with its axis along v
+  for (let y = yc - r; y < yc + r - 1e-6; y += VS) {
+    const dy = y + VS / 2 - yc, h = Math.sqrt(Math.max(0, r * r - dy * dy));
+    if (h > 0.06) box(uc - h, y, v0, uc + h, y + VS, v1, m);
+  }
+}
+function cylU(u0, u1, yc, vc, r, m) {                        // cylinder with its axis along u (tanks, spare tyre)
+  for (let y = yc - r; y < yc + r - 1e-6; y += VS) {
+    const dy = y + VS / 2 - yc, h = Math.sqrt(Math.max(0, r * r - dy * dy));
+    if (h > 0.06) box(u0, y, vc - h, u1, y + VS, vc + h, m);
+  }
+}
+function axle(uc, Wd, r, dual) {                             // wheel wells, tyres, hubcaps, axle
+  const yc = G0 + r, tw = dual ? 0.75 : 0.5;
+  for (const s of [-1, 1]) {
+    const o0 = s < 0 ? -Wd / 2 - 0.3 : Wd / 2 - tw - 0.05, o1 = s < 0 ? -Wd / 2 + tw + 0.05 : Wd / 2 + 0.3;
+    cyl(uc, yc, r + 0.15, o0, o1, 0);                        // well
+    const t0 = s < 0 ? -Wd / 2 : Wd / 2 - tw, t1 = t0 + tw;
+    cyl(uc, yc, r, t0, t1, M.tire);
+    const h0 = s < 0 ? t0 : t1 - VS;
+    cyl(uc, yc, r * 0.55, h0, h0 + VS, M.silver);
+  }
+  box(uc - 0.125, yc - 0.125, -Wd / 2 + 0.5, uc + 0.125, yc + 0.125, Wd / 2 - 0.5, M.tire);
+}
+function at(base, u, v, deg = 0) {                           // sub-frame at a local point of another frame
+  const [x, z] = toW(u, v, base), a = Math.atan2(base.s, base.c) + deg * Math.PI / 180;
+  F = { ox: x, oz: z, c: Math.cos(a), s: Math.sin(a) };
+}
+// Conventional school bus, ~10.6 m, front at +u: hood with black grille bars and round
+// headlight pods on the fenders, "SCHOOL BUS" header, three black side stripes, dark windows,
+// STOP arm, mirrors on stalks, big dark rear emergency window
+const decals = [];                                           // lettered faces: { o, u, w, h } in world space
+function decal(row, u0, y0, v0, len, h, alongV) {            // registers a lettered rectangle in the current frame
+  const o = toW(u0, v0), k = Math.sign(len), d = alongV ? [-F.s * k, F.c * k] : [F.c * k, F.s * k];   // negative length runs backwards
+  decals[row] = { o: [o[0], y0, o[1]], u: [d[0], 0, d[1]], w: Math.abs(len), h };
+}
+function schoolBus() {
+  const Wd = 2.5, h = Wd / 2, B = M.bus;
+  rbox(-5.3, 0.75, -h, 3.9, 3.2, h, B, 0.3, 0.2);
+  box(-5.1, 3.0, -1.0, 3.7, 3.2, 1.0, B);
+  for (let u = -4.95; u < 3.2; u += 0.75) box(u, 1.95, -h, u + 0.55, 2.7, h, M.glass);   // dark window panes
+  for (const y of [1.25, 1.6, 2.85]) { box(-5.3, y, -h, 3.9, y + VS, -h + VS, M.tire); box(-5.3, y, h - VS, 3.9, y + VS, h, M.tire); }   // stripes
+  box(3.65, 1.95, -1.05, 3.9, 2.7, 1.05, M.silver);         // windshield (light, like the reference)
+  box(3.65, 2.75, -1.25, 3.9, 3.2, 1.25, M.busText);        // "SCHOOL BUS" header
+  box(3.65, 2.75, -1.25, 3.9, 3.2, -0.95, M.tire); box(3.65, 2.75, 0.95, 3.9, 3.2, 1.25, M.tire);
+  decal(1, 3.9, 2.75, 0.95, -1.9, 0.45, true);
+  // hood and rounded fenders
+  rbox(3.9, 0.75, -0.75, 5.4, 1.95, 0.75, B, 0.25, 0.3);
+  for (const s of [-1, 1]) { const v0 = s < 0 ? -h : 0.75, v1 = s < 0 ? -0.75 : h;
+    rbox(3.9, 0.75, v0, 5.35, 1.55, v1, B, 0.3, 0.45);
+    cylU(5.0, 5.35, 1.75, s * 1.0, 0.22, M.tire);           // headlight pods on the fenders
+    box(4.3, 1.9, s * h - 0.1, 4.55, 2.1, s * h + s * 0.45, M.tire); box(4.55, 2.1, s * (h + 0.3) - 0.12, 4.8, 2.6, s * (h + 0.3) + 0.12, M.silver);   // mirror stalk + head
+    box(-5.55, 2.05, s > 0 ? 0.75 : -1.05, -5.3, 2.35, s > 0 ? 1.05 : -0.75, M.red);  // rear lights
+    box(3.65, 3.0, s > 0 ? 0.55 : -0.85, 3.95, 3.25, s > 0 ? 0.85 : -0.55, M.barrier); }
+  box(5.4, 0.85, -0.55, 5.65, 1.85, 0.55, B);
+  for (let v = -0.55; v < 0.55; v += 0.25) box(5.4, 0.9, v, 5.65, 1.8, v + 0.12 < 0.55 ? v + 0.125 : 0.55, M.tire);   // vertical grille bars
+  box(5.4, 0.6, -h, 5.7, 0.9, h, M.tire); box(5.4, 0.6, -h, 5.7, 0.9, -0.85, M.silver); box(5.4, 0.6, 0.85, 5.7, 0.9, h, M.silver);   // bumper
+  // rear: big dark emergency window, black bumper band
+  box(-5.55, 1.9, -0.75, -5.3, 2.75, 0.75, M.tire); box(-5.6, 0.6, -h, -5.3, 1.0, h, M.tire);
+  // STOP arm (octagon) on the driver side
+  { const sv = -h - 0.3; box(2.6, 1.75, -h - 0.1, 2.85, 1.95, -h, M.tire);
+    for (const [dy, half] of [[0, 0.15], [0.25, 0.3], [0.5, 0.3], [0.75, 0.15]]) box(2.6, 1.45 + dy, sv - half - 0.1, 2.85, 1.7 + dy, sv + half - 0.1, M.red); }
+  box(2.9, 1.0, h - 0.25, 3.6, 2.7, h, M.glass);            // folding door
+  axle(3.15, Wd, 0.5); axle(-2.7, Wd, 0.5, true);
+}
+// cab-over semi tractor with a ribbed silver trailer, front at +u
+function semiTruck() {
+  const Wd = 2.5, h = Wd / 2;
+  // trailer
+  rbox(-6.3, 1.25, -1.3, 0.6, 4.0, 1.3, M.silver, 0.2, 0.2);
+  box(-6.3, 1.0, -1.3, 0.6, 1.25, 1.3, M.metal);             // bottom rail
+  for (let u = -6.0; u < 0.5; u += 0.75) { box(u, 1.25, -1.3, u + VS, 3.85, -1.05, M.metal); box(u, 1.25, 1.05, u + VS, 3.85, 1.3, M.metal); }
+  box(-6.55, 1.25, -1.3, -6.3, 3.95, 1.3, M.metal); box(-6.55, 1.25, -0.05, -6.3, 3.95, 0.05, M.tire);   // rear doors
+  box(-6.55, 0.6, -1.1, -6.3, 0.85, 1.1, M.red);              // underride bar
+  for (const s of [-1, 1]) { box(-6.55, 1.3, s > 0 ? 0.8 : -1.1, -6.3, 1.55, s > 0 ? 1.1 : -0.8, M.red); box(-0.5, G0, s * 0.9 - 0.12, -0.25, 1.0, s * 0.9 + 0.12, M.metal); }   // tail lights, landing legs
+  axle(-5.2, Wd, 0.5, true); axle(-4.05, Wd, 0.5, true);
+  // tractor
+  box(-0.4, 0.8, -0.55, 4.5, 1.1, 0.55, M.tire);              // chassis rails
+  box(-0.3, 1.0, -0.6, 1.0, 1.25, 0.6, M.metal);              // fifth wheel
+  rbox(2.0, 1.0, -h, 4.5, 3.6, h, M.red, 0.3, 0.25);
+  box(4.25, 2.3, -1.05, 4.5, 3.2, 1.05, M.glass);             // windshield
+  box(4.25, 2.7, -0.05, 4.5, 3.2, 0.05, M.red);
+  for (const s of [-1, 1]) box(3.2, 2.3, s > 0 ? h - VS : -h, 4.1, 3.1, s > 0 ? h : -h + VS, M.glass);   // side windows
+  box(4.5, 1.15, -0.85, 4.75, 2.1, 0.85, M.silver);           // chrome grille with dark slats
+  for (let y = 1.25; y < 2.0; y += 0.5) box(4.5, y, -0.75, 4.75, y + VS, 0.75, M.tire);
+  box(4.5, 0.75, -h, 4.85, 1.05, h, M.silver);                // bumper
+  for (const s of [-1, 1]) {
+    box(4.5, 1.4, s > 0 ? 0.9 : -1.15, 4.75, 1.65, s > 0 ? 1.15 : -0.9, M.lamp);
+    box(4.2, 2.3, s * h, 4.45, 3.1, s * (h + 0.3), M.silver);                                       // mirrors
+    cylU(0.9, 2.0, 1.15, s * 0.95, 0.35, M.silver);                                                // fuel tanks
+    box(1.55, 1.0, s * (h - 0.05) - 0.12, 1.8, 4.6, s * (h - 0.05) + 0.12, M.silver);             // exhaust stacks
+    box(4.5, 3.6, s * 0.6 - 0.1, 4.75, 3.8, s * 0.6 + 0.1, M.lamp);                               // cab lights
+  }
+  axle(3.5, Wd, 0.55); axle(0.4, Wd, 0.5, true);
+}
+// M151-style military jeep, front at +u
+function jeep() {
+  const Wd = 1.7, h = Wd / 2;
+  rbox(-1.75, 0.6, -h, 1.75, 1.3, h, M.olive, 0.12, 0.12);
+  box(-1.55, 0.9, -h + 0.2, 0.35, 1.3, h - 0.2, 0);          // open tub
+  box(-1.4, 0.9, -0.65, -0.9, 1.3, 0.65, M.olive); box(-0.4, 0.9, -0.65, 0.1, 1.2, -0.1, M.olive); box(-0.4, 0.9, 0.1, 0.1, 1.2, 0.65, M.olive);   // seats
+  box(0.0, 1.2, -0.45, 0.25, 1.45, -0.2, M.tire);            // steering wheel
+  box(0.35, 1.3, -h, 0.6, 2.15, h, M.olive); box(0.35, 1.45, -h + 0.15, 0.6, 1.95, h - 0.15, M.glass);   // windshield frame
+  box(1.75, 0.75, -0.6, 2.0, 1.25, 0.6, M.olive);
+  for (let v = -0.5; v < 0.5; v += 0.5) box(1.75, 0.8, v, 2.0, 1.2, v + VS, M.tire);   // grille slots
+  for (const s of [-1, 1]) box(1.75, 0.85, s > 0 ? 0.6 : -0.85, 2.0, 1.1, s > 0 ? 0.85 : -0.6, M.lamp);
+  box(0.9, 1.05, -0.25, 1.35, 1.3, 0.25, M.white);           // hood star
+  for (const s of [-1, 1]) box(-1.5, 1.3, s * 0.7 - 0.1, -1.3, 2.2, s * 0.7 + 0.1, M.olive);
+  box(-1.5, 2.0, -0.8, -1.3, 2.2, 0.8, M.olive);              // roll bar
+  cylU(-2.05, -1.75, 1.15, 0, 0.42, M.tire); cylU(-2.1, -2.05, 1.15, 0, 0.2, M.olive);   // spare tyre
+  box(-0.2, 1.3, h - 0.25, 0.3, 1.5, h, M.olive);
+  axle(1.15, Wd, 0.4); axle(-1.15, Wd, 0.4);
+}
+// 1950s pickup (green) and sedan (white), front at +u
+function pickup(m) {
+  const Wd = 1.95, h = Wd / 2;
+  rbox(-2.4, 0.6, -h, 2.45, 1.3, h, m, 0.25, 0.35);
+  rbox(-0.55, 1.3, -0.9, 0.95, 2.2, 0.9, m, 0.3, 0.25);      // rounded cab
+  box(0.75, 1.5, -0.75, 1.0, 2.0, 0.75, M.glass);            // windshield
+  for (const s of [-1, 1]) box(-0.35, 1.5, s > 0 ? 0.65 : -0.9, 0.65, 2.0, s > 0 ? 0.9 : -0.65, M.glass);
+  box(-0.8, 1.5, -0.6, -0.55, 1.95, 0.6, M.glass);
+  box(-2.25, 0.95, -h + 0.2, -0.65, 1.3, h - 0.2, 0);         // bed
+  box(2.45, 0.7, -0.6, 2.7, 1.15, 0.6, M.silver);            // grille
+  box(2.45, 0.5, -h, 2.75, 0.75, h, M.silver); box(-2.65, 0.5, -h, -2.4, 0.75, h, M.silver);   // chrome bumpers
+  for (const s of [-1, 1]) { box(2.25, 1.05, s > 0 ? 0.55 : -0.8, 2.5, 1.3, s > 0 ? 0.8 : -0.55, M.lamp);
+    box(-2.65, 0.8, s > 0 ? 0.6 : -0.85, -2.4, 1.05, s > 0 ? 0.85 : -0.6, M.red); }
+  axle(1.55, Wd, 0.42); axle(-1.6, Wd, 0.42);
+}
+function sedan(m) {
+  const Wd = 2.0, h = Wd / 2;
+  rbox(-2.7, 0.55, -h, 2.7, 1.25, h, m, 0.25, 0.4);
+  rbox(-1.3, 1.25, -0.88, 0.9, 1.95, 0.88, m, 0.3, 0.45);    // greenhouse
+  box(-1.0, 1.35, -0.9, 0.6, 1.8, 0.9, M.glass); box(-1.1, 1.35, -0.6, 0.75, 1.8, 0.6, M.glass);
+  box(-1.0, 1.35, -0.05, 0.6, 1.8, 0.05, m);
+  box(-2.7, 0.55, -h, 2.7, 0.8, h, M.teal);                  // two-tone skirt
+  for (const s of [-1, 1]) { box(-2.95, 1.0, s * 0.95 - 0.12, -2.0, 1.45, s * 0.95 + 0.12, m);   // tail fins
+    box(-2.95, 1.0, s > 0 ? 0.6 : -0.85, -2.7, 1.25, s > 0 ? 0.85 : -0.6, M.red);
+    box(2.7, 0.95, s > 0 ? 0.55 : -0.8, 2.95, 1.2, s > 0 ? 0.8 : -0.55, M.lamp); }
+  box(2.7, 0.55, -h, 2.95, 0.8, h, M.silver); box(-2.95, 0.55, -h, -2.7, 0.8, h, M.silver);
+  box(2.7, 0.8, -0.45, 2.95, 0.95, 0.45, M.silver);
+  axle(1.75, Wd, 0.4); axle(-1.75, Wd, 0.4);
+}
+function fenceLine(x0, z0, x1, z1, h = 1.4, m = M.fence) {   // world coords: a picket run in its own aligned volume
+  const len = Math.hypot(x1 - x0, z1 - z0), a = Math.atan2(z1 - z0, x1 - x0), prev = [CV, F];
+  F = { ox: x0, oz: z0, c: Math.cos(a), s: Math.sin(a) };
+  CV = makeVol(F, -0.25, -0.25, len + 0.25, 0.25, h + 0.5);
+  box(0, h - 0.6, -0.125, len, h - 0.45, 0.125, m); box(0, 0.45, -0.125, len, 0.6, 0.125, m);   // rails
+  for (let d = 0; d < len; d += 0.25) {
+    const top = (d % 2 < 0.25) ? h + 0.2 : (d % 0.5 < 0.25 ? h : 0);   // posts every 2 m, pickets every 0.5 m
+    if (top) box(d, G0, -0.125, d + 0.15, top, 0.125, m);
+  }
+  [CV, F] = prev;
+}
+function gable(u0, u1, v0, v1, y, rise, mat, endMat) {      // ridge along u
+  const half = (v1 - v0) / 2, n = Math.round(rise / VS);
+  for (let i = 0; i < n; i++) {
+    const inset = half * i / n, yy = y + i * VS;
+    box(u0 - 0.35, yy, v0 - 0.35 + inset, u1 + 0.35, yy + VS, v1 + 0.35 - inset, mat);
+    if (endMat) { box(u0, yy, v0 + inset, u0 + 0.5, yy + VS, v1 - inset, endMat); box(u1 - 0.5, yy, v0 + inset, u1, yy + VS, v1 - inset, endMat); }
+  }
+  box(u0 - 0.35, y + n * VS, v0 + half - 0.2, u1 + 0.35, y + n * VS + VS, v0 + half + 0.2, mat);
+}
+function stairs(u0, v0, v1, dir, steps, y0, alongV) {        // a flight of 0.25 m risers, 0.45 m treads
+  for (let i = 1; i <= steps; i++) {
+    const a = u0 + dir * 0.45 * (i - 1), b = a + dir * 0.45, lo = Math.min(a, b), hi = Math.max(a, b);
+    if (alongV) box(v0, G0, lo, v1, y0 + VS * i, hi, M.wood); else box(lo, G0, v0, hi, y0 + VS * i, v1, M.wood);
+  }
+}
+
+// --- ground ------------------------------------------------------------------------
+for (let iz = 0; iz < D; iz++) for (let ix = 0; ix < W; ix++) {
+  const x = (ix + 0.5) * VS, z = (iz + 0.5) * VS, inside = inPoly(x, z), d = Math.abs(x - roadX(z));
+  let m = inside ? M.grass : M.sand;
+  if (d < 6.5 && (inside || d < 5.5)) m = M.asphalt;
+  else if (d < 8 && inside) m = M.concrete;
+  if (m === M.asphalt && Math.abs(d) < 0.12 && (z % 3) < 1.6) m = M.line;
+  setV(ix, 0, iz, m);
+}
+
+// --- green house (left wing) --------------------------------------------------------
+// Main block u 0..11 (front, facing the street, at u = 11), v 0..7.5. Garage off the south side.
+// Styled after a classic Nuketown green house: raised back deck with a pergola and a diagonal
+// stair down the back wall, stepped brick chimney on the gable, downspouts, white shutters,
+// a door awning, and a garage with two panelled doors.
+const FG = (() => { place(290, 210, 19.7); return F; })();
+{
+  beginVol(290, 210, 19.7, -4, -2, 17, 15, 10);
+  const g = M.green, U1 = 3.25, U2 = 3.5, TOP = 6.25;
+  box(11, 0, 2.5, 13.5, G0, 4.7, M.concrete);              // front walk
+  // shell
+  box(0, 0, 0, 11, G0, 7.5, M.wood);
+  box(0, G0, 0, 11, TOP, 7.5, g);
+  box(0, G0, 0, 11, 0.5, 7.5, M.trim);                    // white base board
+  cut(0.5, G0, 0.5, 10.5, TOP, 7);
+  box(0, U1, 0, 11, U2, 7.5, M.trim); box(0.5, U1, 0.5, 10.5, U2, 7, M.wood);
+  gable(0, 11, 0, 7.5, TOP, 2.25, M.roof, g);
+  box(-0.1, TOP - 0.25, -0.35, 11.1, TOP, 0, M.trim); box(-0.1, TOP - 0.25, 7.5, 11.1, TOP, 7.85, M.trim);   // fascia
+  for (const [u, v] of [[-0.25, -0.25], [11, -0.25], [-0.25, 7.5], [11, 7.5]]) box(u, G0, v, u + 0.25, TOP, v + 0.25, M.white);   // downspouts
+  // stepped brick chimney on the north gable
+  box(4.0, G0, -1.2, 6.0, 2.2, 0, M.brick); box(4.25, 2.2, -1.0, 5.75, 2.7, 0, M.brick);
+  box(4.5, 2.7, -0.8, 5.5, 9.2, 0, M.brick); box(4.35, 9.2, -0.95, 5.65, 9.45, 0.15, M.brick);
+  // front
+  cut(10.5, G0, 3.1, 11, 2.4, 4.2);                         // door
+  box(11, 2.5, 2.7, 12.0, 2.75, 4.6, M.wood);              // door awning (pergola slats)
+  for (let v = 2.8; v < 4.6; v += 0.5) box(11, 2.75, v, 12.0, 3.0, v + 0.25, M.wood);
+  cut(10.5, 1.2, 0.9, 11, 2.4, 2.4); cut(10.5, 1.2, 5.0, 11, 2.4, 6.5);
+  box(10.5, 1.2, 1.6, 11, 2.4, 1.7, M.trim); box(10.5, 1.75, 0.9, 11, 1.85, 2.4, M.trim);   // muntins
+  box(10.5, 1.2, 5.7, 11, 2.4, 5.8, M.trim); box(10.5, 1.75, 5.0, 11, 1.85, 6.5, M.trim);
+  cut(10.5, 3.75, 1.8, 11, 5.6, 5.7);                       // big upstairs window over the street
+  box(10.5, 3.75, 3.65, 11, 5.6, 3.85, M.trim);
+  for (const [a, b, y0, y1] of [[0.4, 0.9, 1.2, 2.4], [2.4, 2.9, 1.2, 2.4], [4.5, 5.0, 1.2, 2.4], [6.5, 7.0, 1.2, 2.4], [1.3, 1.8, 3.75, 5.6], [5.7, 6.2, 3.75, 5.6]])
+    box(11, y0, a, 11.25, y1, b, M.white);                  // white louvred shutters
+  // porch roof + crates to climb to the window
+  box(11, 3.0, 1.5, 13.0, U1, 6.0, M.trim);
+  box(12.6, G0, 1.6, 12.9, 3.0, 1.9, M.trim); box(12.6, G0, 5.6, 12.9, 3.0, 5.9, M.trim);
+  box(13.0, G0, 5.0, 14.0, 2.0, 6.0, M.crate); box(14.0, G0, 5.0, 15.0, 1.0, 6.0, M.crate);
+  // sides / back
+  cut(0, G0, 5.0, 0.5, 2.4, 6.2);                           // back door, under the deck
+  cut(0, 1.2, 1.2, 0.5, 2.4, 2.6);
+  cut(8.4, 3.75, 0, 9.9, 5.4, 0.5); cut(1.5, 1.2, 0, 3.0, 2.4, 0.5);
+  cut(1.0, 3.75, 7, 2.6, 5.4, 7.5);
+  cut(9.0, G0, 7, 10.2, 2.4, 7.5);                          // side door toward the garage / driveway
+  // raised back deck + pergola, stair running down along the back wall
+  box(-2.6, U1, 0.8, 0, U2, 5.2, M.wood);
+  cut(0, U2, 2.0, 0.5, U2 + 2.2, 3.2);                      // upstairs door onto the deck
+  for (const [u, v] of [[-2.6, 0.8], [-2.6, 4.95], [-0.3, 0.8]]) box(u, G0, v, u + 0.25, 6.0, v + 0.25, M.wood);
+  box(-2.6, U2, 0.8, -2.35, U2 + 1.0, 5.2, M.wood); box(-2.6, U2, 0.8, 0, U2 + 1.0, 1.05, M.wood);
+  for (let u = -2.6; u < 0; u += 0.5) box(u, 5.75, 0.8, u + 0.25, 6.0, 5.2, M.wood);      // pergola slats
+  box(-2.6, 6.0, 0.8, 0, 6.25, 1.05, M.wood); box(-2.6, 6.0, 4.95, 0, 6.25, 5.2, M.wood);
+  for (let i = 1; i <= 13; i++) box(-1.5, G0, 5.2 + 0.45 * (13 - i), 0, G0 + VS * i, 5.2 + 0.45 * (14 - i), M.wood);
+  box(-1.75, G0 + 1, 5.2, -1.5, U2 + 1.0, 11.05, M.wood);  // stair rail
+  // interior stairs along the north wall, rising toward the street
+  stairs(2, 0.5, 1.7, 1, 13, G0, false);
+  cut(1.6, U1, 0.5, 8.0, U2, 1.7);
+  box(1.6, U2, 1.7, 8.0, U2 + 1.0, 1.95, M.trim);
+  // furniture
+  box(0.5, G0, 6.0, 3.5, 1.15, 7.0, M.cream); box(0.5, G0, 3.0, 1.3, 2.2, 4.4, M.white);   // kitchen + fridge
+  box(6, G0, 5.6, 9.2, 0.75, 6.6, M.couch); box(6, G0, 6.3, 9.2, 1.3, 6.6, M.couch);
+  box(6.6, G0, 3.8, 8.6, 0.65, 4.9, M.wood); box(9.6, G0, 0.6, 10.4, 1.1, 2.0, M.glass);
+  box(1, U2, 4.5, 3.4, 4.0, 6.8, M.white); box(1, U2, 4.5, 1.25, 4.6, 6.8, M.wood);           // bed
+  box(5, U2, 6.6, 7.6, 5.4, 7.0, M.wood);                                                     // bookshelf
+  mannequin(7.5, 2.8); mannequin(3.5, 3.0, U2);
+  // garage: u 3.6..8.1, v 7.5..13, two panelled doors facing east (one rolled up)
+  box(3.6, 0, 7.5, 8.1, G0, 13, M.concrete);
+  box(3.6, G0, 7.5, 8.1, 3.0, 13, g); box(3.6, G0, 7.5, 8.1, 0.5, 13, M.trim);
+  cut(4.1, G0, 7.5, 7.6, 3.0, 12.5);
+  gable(3.6, 8.1, 7.5, 13, 3.0, 1.0, M.roof, g);
+  cut(7.6, G0, 8.2, 8.1, 2.4, 10.1); box(7.6, 2.15, 8.2, 8.1, 2.4, 10.1, M.gdoor);        // door A: open
+  box(7.6, G0, 10.4, 8.1, 2.4, 12.3, M.gdoor); box(7.6, 1.9, 10.55, 8.1, 2.15, 12.15, M.glass);   // door B: closed, window row
+  box(7.6, G0, 10.1, 8.1, 2.6, 10.4, M.white); box(7.6, 2.4, 8.0, 8.1, 2.6, 12.5, M.white);
+  cut(3.6, G0, 10.8, 4.1, 2.4, 11.9);
+  box(2.6, G0, 8.6, 3.6, 1.8, 10.6, g); box(2.45, 1.8, 8.45, 3.6, 2.05, 10.75, M.roof);   // side storage bump
+  box(4.1, G0, 12.0, 6.5, 2.2, 12.5, M.metal); box(4.3, G0, 8.2, 5.5, 1.0, 9.4, M.crate);
+  // driveway + green pickup
+  box(8.1, 0, 8.2, 13.5, G0, 12.5, M.concrete);
+  { const base = F; at(base, 10.9, 10.4, 180); pickup(M.pickup); F = base; }
+  endVol();
+}
+
+// --- yellow house (right wing) -------------------------------------------------------
+// Main block u 0..11.5 (front at u = 0, facing the street), v 0..7.8. North garage wing, back deck.
+// Styled as a mid-century split-level: single-slope roofs at two heights with a clerestory
+// window band, a flat-roofed dormer, a wide eave over a ribbed roll-up garage door,
+// a capped chimney, white louvred shutters and a pergola deck with its stair.
+const FY = (() => { place(695, 312, -12); return F; })();
+{
+  beginVol(695, 312, -12, -5, -7, 23.5, 12.5, 10);
+  const y = M.yellow, U1 = 3.25, U2 = 3.5, TOP = 6.0;
+  box(-2.5, 0, 3.3, 0, G0, 4.9, M.concrete);
+  box(0, 0, 0, 11.5, G0, 7.8, M.wood);
+  box(0, G0, 0, 11.5, TOP, 7.8, y);
+  box(0, G0, 0, 11.5, 0.75, 7.8, M.stone);                 // stone base course
+  cut(0.5, G0, 0.5, 11, TOP, 7.3);
+  box(0, U1, 0, 11.5, U2, 7.8, M.trim); box(0.5, U1, 0.5, 11, U2, 7.3, M.wood);
+  // mono-pitch roof: high on the north side (clerestory band under it), low on the south
+  const RH = 7.2, RL = 6.0;
+  for (let v = -0.75; v < 8.55; v += VS) {
+    const yy = RH + (RL - RH) * Math.min(1, Math.max(0, (v + 0.75) / 9.3));
+    box(-0.75, yy, v, 12.25, yy + VS, v + VS, M.roof);
+    if (v >= 0 && v < 7.8) { box(0, TOP, v, 0.5, yy, v + VS, y); box(11, TOP, v, 11.5, yy, v + VS, y); }   // end walls up to the roof
+  }
+  box(-0.75, RH - 0.25, -0.85, 12.25, RH, -0.6, M.trim);   // fascia
+  box(0, TOP, 0, 11.5, RH - 0.1, 0.5, y);                  // clerestory band on the north wall
+  for (let u = 0.8; u < 10.8; u += 1.25) box(u, TOP + 0.2, 0, u + 0.95, RH - 0.35, 0.5, M.glass);
+  // capped chimney (yellow box, dark cap) through the roof
+  box(1.6, G0, 3.4, 2.6, 8.2, 4.4, y); box(1.45, 8.2, 3.25, 2.75, 8.45, 4.55, M.roof);
+  // front (u = 0)
+  cut(0, G0, 3.5, 0.5, 2.4, 4.7);
+  box(-0.25, 2.4, 3.3, 0, 2.65, 4.9, M.white);             // door head trim
+  cut(0, 1.2, 1.0, 0.5, 2.4, 2.6); cut(0, 1.2, 5.4, 0.5, 2.4, 7.0);
+  box(0, 1.75, 1.0, 0.5, 1.85, 2.6, M.trim); box(0, 1.75, 5.4, 0.5, 1.85, 7.0, M.trim);
+  cut(0, 3.75, 2.0, 0.5, 5.6, 5.9);
+  box(0, 3.75, 3.85, 0.5, 5.6, 4.05, M.trim);
+  for (const [a, b, y0, y1] of [[0.5, 1.0, 1.2, 2.4], [2.6, 3.1, 1.2, 2.4], [4.9, 5.4, 1.2, 2.4], [7.0, 7.5, 1.2, 2.4], [1.5, 2.0, 3.75, 5.6], [5.9, 6.4, 3.75, 5.6]])
+    box(-0.25, y0, a, 0, y1, b, M.white);                   // white louvred shutters
+  box(-2.0, 3.0, 1.8, 0, U1, 6.2, M.trim);                 // porch roof
+  box(-1.9, G0, 1.9, -1.6, 3.0, 2.2, M.trim); box(-1.9, G0, 5.8, -1.6, 3.0, 6.1, M.trim);
+  box(-3.0, G0, 1.9, -2.0, 2.0, 2.9, M.crate); box(-4.0, G0, 1.9, -3.0, 1.0, 2.9, M.crate);
+  for (const [u, v] of [[-0.25, -0.25], [-0.25, 7.8], [11.5, 7.8]]) box(u, G0, v, u + 0.25, RL, v + 0.25, M.white);   // downspouts
+  // south side windows (louvred), back
+  for (const u of [2.5, 7.5]) { cut(u, 1.2, 7.3, u + 1.6, 2.4, 7.8); cut(u, 3.75, 7.3, u + 1.6, 5.2, 7.8);
+    box(u - 0.5, 3.75, 7.8, u, 5.2, 8.05, M.white); box(u + 1.6, 3.75, 7.8, u + 2.1, 5.2, 8.05, M.white); }
+  cut(11, G0, 3.0, 11.5, 2.4, 4.2);                         // back door under the deck
+  cut(11, U2, 1.4, 11.5, U2 + 2.2, 2.6);                    // upstairs door onto the deck
+  // interior stairs along the south wall, rising toward the front
+  stairs(9.5, 6.1, 7.3, -1, 13, G0, false);
+  cut(3.4, U1, 6.1, 9.9, U2, 7.3);
+  box(3.4, U2, 5.85, 9.9, U2 + 1.0, 6.1, M.trim);
+  box(10, G0, 0.5, 11, 1.15, 3.5, M.cream); box(6, G0, 0.6, 9, 0.75, 1.6, M.couch); box(6, G0, 0.6, 9, 1.3, 0.9, M.couch);
+  box(1, U2, 0.6, 3.4, 4.0, 2.9, M.white); box(8.2, U2, 0.5, 10.6, 5.4, 0.9, M.wood);
+  mannequin(4, 4); mannequin(8.5, 3.2, U2);
+  // north garage wing: low mono-pitch roof with a wide eave over a ribbed roll-up door
+  box(4.4, 0, -5.4, 9.9, G0, 0, M.concrete);
+  box(4.4, G0, -5.4, 9.9, 3.0, 0, y); box(4.4, G0, -5.4, 9.9, 0.75, 0, M.stone);
+  cut(4.9, G0, -4.9, 9.4, 3.0, 0.5);
+  for (let v = -5.9; v < 0; v += VS) { const yy = 3.0 + 0.9 * (v + 5.9) / 5.9; box(2.9, yy, v, 10.4, yy + VS, v + VS, M.roof);
+    box(4.4, 3.0, v, 4.9, yy, v + VS, y); box(9.4, 3.0, v, 9.9, yy, v + VS, y); }
+  box(4.4, G0, -4.5, 4.9, 2.6, -0.9, M.gdoor);              // ribbed roll-up door (closed) ...
+  cut(4.4, G0, -2.6, 4.9, 2.3, -0.9);                       // ... with a walk-through gap
+  for (const v of [-4.6, -0.9]) box(2.95, G0, v, 3.2, 3.0, v + 0.25, M.trim);   // eave posts
+  // flat-roofed dormer with a window row, sitting on the wing roof
+  box(5.6, 3.4, -3.6, 8.7, 4.6, -1.2, y); box(5.4, 4.6, -3.8, 8.9, 4.85, -1.0, M.roof);
+  for (let u = 5.85; u < 8.5; u += 0.75) box(u, 3.75, -3.85, u + 0.5, 4.35, -3.6, M.glass);
+  cut(6.2, G0, -0.5, 7.4, 2.4, 0.5);                        // wing <-> house
+  cut(9.4, G0, -3.4, 9.9, 2.4, -2.3);
+  box(5.2, G0, -4.8, 7.2, 1.0, -3.6, M.crate); box(8.6, G0, -4.8, 9.3, 2.0, -1.5, M.metal);
+  box(-3.5, 0, -4.5, 4.4, G0, -0.9, M.concrete);            // driveway
+  // back deck with pergola and stairs down to the yard
+  box(11.5, U1, 0.5, 14.8, U2, 5.5, M.wood);
+  for (const [u, v] of [[11.6, 0.6], [14.4, 0.6], [14.4, 5.1], [11.6, 5.1]]) box(u, G0, v, u + 0.3, 6.0, v + 0.3, M.wood);
+  box(14.5, U2, 0.5, 14.8, U2 + 1.0, 5.5, M.wood); box(11.5, U2, 0.5, 14.8, U2 + 1.0, 0.8, M.wood);
+  box(11.5, U2, 5.2, 13.3, U2 + 1.0, 5.5, M.wood);
+  for (let u = 11.6; u < 14.8; u += 0.6) box(u, 5.8, 0.5, u + 0.2, 6.0, 5.5, M.wood);   // pergola slats
+  box(11.5, 6.0, 0.6, 14.8, 6.2, 0.9, M.wood); box(11.5, 6.0, 5.1, 14.8, 6.2, 5.4, M.wood);
+  for (let i = 1; i <= 13; i++) box(14.8 + 0.45 * (13 - i), G0, 3.7, 14.8 + 0.45 * (14 - i), G0 + VS * i, 5.1, M.wood);   // stairs east into the yard
+  cut(14.5, U2, 3.7, 14.8, U2 + 1.0, 5.1);
+  box(12.0, 0, 6.2, 13.2, G0 + 0.9, 7.4, M.metal);          // grill under the deck
+  endVol();
+}
+
+// --- centre street -----------------------------------------------------------------
+// school bus, red semi, jeep (positions and headings from the minimap); white sedan by the south-west road
+beginVol(527, 430, 255.5, -6, -2, 6.5, 2, 4.5); schoolBus(); mannequin(1.0, -0.6, 1.0); endVol();
+beginVol(575, 342, 262.6, -7, -2, 5.5, 2, 5); semiTruck(); endVol();
+beginVol(532, 197, 73, -2.5, -1.5, 2.5, 1.5, 2.5); jeep(); endVol();
+beginVol(395, 520, -10, -3.5, -1.5, 3.5, 1.5, 2.5); sedan(M.white); endVol();
+// sandbag line, fence stubs, sign, lamps
+beginVol(485, 274, -37.5, -1.6, -0.6, 1.6, 0.6, 1.5); box(-1.4, G0, -0.4, 1.4, 0.9, 0.4, M.sandbag); box(-1.0, 0.9, -0.3, 1.0, 1.2, 0.3, M.sandbag); endVol();
+beginVol(397, 182, 59, -1.25, -0.25, 1.25, 0.25, 1.75); box(-1.05, G0, -0.125, 1.05, 1.4, 0.125, M.fence); endVol();
+beginVol(692, 168, 66.8, -1.5, -0.25, 1.5, 0.25, 1.75); box(-1.35, G0, -0.125, 1.35, 1.4, 0.125, M.fence); endVol();
+// Welcome to Nuketown sign: maroon lettered board between black square pillars with white ball caps
+place(557, 540, 0);
+for (const u of [-2.3, 1.7, 2.6]) {
+  const hgt = u > 2 ? 3.1 : 2.6;
+  box(u - 0.05, G0, -0.35, u + 0.65, G0 + 0.3, 0.35, M.tire); box(u, G0, -0.3, u + 0.6, hgt, 0.3, M.tire);
+  box(u - 0.05, hgt, -0.35, u + 0.65, hgt + 0.15, 0.35, M.tire);
+  for (const [dy, r] of [[0.15, 0.2], [0.35, 0.3], [0.55, 0.3], [0.75, 0.2]]) box(u + 0.3 - r, hgt + dy, -r, u + 0.3 + r, hgt + dy + 0.2, r, M.white);
+}
+box(-1.7, 0.6, -0.1, 1.7, 1.0, 0.1, M.sign); box(-1.7, 1.0, -0.12, 1.7, 1.15, 0.12, M.tire);
+box(-1.7, 1.15, -0.1, 1.7, 2.4, 0.1, M.signText); box(-1.7, 2.4, -0.12, 1.7, 2.55, 0.12, M.tire);
+decal(0, 1.7, 1.15, 0, -3.4, 1.25, false);                   // reads left to right from the street side (north)
+for (const [px, py] of [[430, 170], [690, 430], [470, 470]]) {
+  place(px, py, 0); box(-0.1, G0, -0.1, 0.1, 4.6, 0.1, M.metal); box(-0.1, 4.4, -0.1, 0.9, 4.55, 0.1, M.metal); box(0.6, 4.2, -0.15, 1.0, 4.4, 0.15, M.lamp);
+}
+worldFrame();
+for (const [px, py] of [[470, 340], [620, 250], [600, 470], [505, 150]]) { const [x, z] = PX(px, py); mannequin(x, z); }
+
+// --- green yard ---------------------------------------------------------------------
+beginVol(187, 127, 15, -2, -1.75, 2, 1.75, 3.5);            // little shed
+box(-1.6, 0, -1.25, 1.6, G0, 1.25, M.concrete); box(-1.6, G0, -1.25, 1.6, 2.4, 1.25, M.green); cut(-1.35, G0, -1.0, 1.35, 2.4, 1.0);
+cut(1.35, G0, -0.5, 1.6, 2.0, 0.5); gable(-1.6, 1.6, -1.25, 1.25, 2.4, 0.75, M.roof, M.green);
+endVol();                                                   // fallout shelter (L-shaped bunker)
+{ const [ax, az] = PX(30, 185), [bx, bz] = PX(105, 215), [cx, cz] = PX(80, 265);
+  box(ax, G0, az, bx, 1.2, bz, M.concrete); box(cx, G0, bz, bx, 1.2, cz, M.concrete);
+  box(ax + 0.6, 1.2, az + 0.5, ax + 1.6, 1.4, az + 1.5, M.metal); box(cx + 0.3, 1.2, cz - 1.5, cx + 1.5, 1.35, cz - 0.4, M.metal); }
+beginVol(145, 392, 18, -2.5, -2.4, 2.5, 2.4, 4);            // gazebo
+box(-2.1, 0, -1.9, 2.1, G0, 1.9, M.wood);
+for (const [u, v] of [[-2, -1.8], [1.8, -1.8], [1.8, 1.6], [-2, 1.6]]) box(u, G0, v, u + 0.25, 2.6, v + 0.25, M.trim);
+gable(-2.1, 2.1, -1.9, 1.9, 2.6, 1.0, M.roof, 0);
+box(-1.0, G0, -0.6, 1.0, 0.8, 0.6, M.wood);
+endVol();
+{ const [a, b] = PX(40, 280), [c, d] = PX(60, 340); fenceLine(a, b, c, d); }
+for (const [px, py] of [[60, 120], [240, 430], [160, 250], [345, 140]]) { const [x, z] = PX(px, py); tree(x, z); }
+for (const [px, py] of [[200, 250], [230, 330], [400, 420]]) { const [x, z] = PX(px, py); bush(x, z); }
+{ const [x, z] = PX(110, 240); mannequin(x, z); }
+
+// --- yellow yard --------------------------------------------------------------------
+beginVol(882, 145, -12, -2, -2.25, 2, 2.25, 3.5);           // yellow shed
+box(-1.6, 0, -1.8, 1.6, G0, 1.8, M.concrete); box(-1.6, G0, -1.8, 1.6, 2.5, 1.8, M.yellow); cut(-1.35, G0, -1.55, 1.35, 2.5, 1.55);
+cut(-0.5, G0, 1.55, 0.5, 2.1, 1.8); gable(-1.6, 1.6, -1.8, 1.8, 2.5, 0.75, M.roof, M.yellow);
+endVol(); beginVol(1000, 142, -12, -1.75, -3.75, 1.75, 3.75, 3.25);   // sandbox + swing set
+box(-1.45, 0, -3.4, 1.45, G0 + 0.05, 3.4, M.sand); box(-1.5, G0, -3.45, 1.5, 0.5, -3.3, M.wood); box(-1.5, G0, 3.3, 1.5, 0.5, 3.45, M.wood);
+box(-1.5, G0, -3.45, -1.35, 0.5, 3.45, M.wood); box(1.35, G0, -3.45, 1.5, 0.5, 3.45, M.wood);
+for (const v of [-2.5, 2.5]) { box(-1.0, G0, v - 0.1, -0.8, 2.8, v + 0.1, M.red); box(0.8, G0, v - 0.1, 1.0, 2.8, v + 0.1, M.red); }
+box(-1.0, 2.8, -2.6, 1.0, 3.0, 2.6, M.red); box(-0.3, 0.7, -1.5, 0.3, 0.8, -0.8, M.wood); box(-0.3, 0.7, 0.8, 0.3, 0.8, 1.5, M.wood);
+endVol(); beginVol(1010, 250, -12, -1.75, -1, 1.75, 1, 1.75); box(-1.4, G0, -0.7, 1.4, 1.1, 0.7, M.brick); box(-0.6, 1.1, -0.5, 0.6, 1.4, 0.5, M.metal);   // BBQ
+endVol(); beginVol(927, 300, -8, -1.75, -0.5, 1.75, 0.5, 1.25); box(-1.6, G0, -0.3, 1.6, 1.0, 0.3, M.hedge);
+endVol(); beginVol(962, 400, -12, -0.5, -0.5, 0.5, 0.5, 1.75); box(-0.06, G0, -0.06, 0.06, 1.1, 0.06, M.wood); box(-0.25, 1.1, -0.15, 0.25, 1.4, 0.15, M.metal);
+endVol();
+{ const [a, b] = PX(1035, 275), [c, d] = PX(1060, 355); fenceLine(a, b, c, d); }
+for (const [px, py] of [[1080, 330], [780, 140], [760, 440], [1060, 160]]) { const [x, z] = PX(px, py); tree(x, z); }
+for (const [px, py] of [[720, 420], [660, 300], [900, 400]]) { const [x, z] = PX(px, py); bush(x, z); }
+{ const [x, z] = PX(940, 330); mannequin(x, z); }
+
+// --- boundary fence and the desert beyond ---------------------------------------------
+for (let i = 0; i < BOUND.length; i++) {
+  const [x0, z0] = BOUND[i], [x1, z1] = BOUND[(i + 1) % BOUND.length];
+  const mx = (x0 + x1) / 2, mz = (z0 + z1) / 2;
+  if (Math.abs(mx - roadX(mz)) < 8) {                        // across the street: sandbags and road barriers
+    const n = Math.ceil(Math.hypot(x1 - x0, z1 - z0));
+    for (let k = 0; k < n; k++) { const x = x0 + (x1 - x0) * (k + 0.5) / n, z = z0 + (z1 - z0) * (k + 0.5) / n;
+      box(x - 0.45, G0, z - 0.3, x + 0.45, 1.0, z + 0.3, k & 1 ? M.barrier : M.white); }
+  } else fenceLine(x0, z0, x1, z1, 1.6);
+}
+for (let x = 1; x < MW - 1; x += 3) for (const z of [1, MD - 1.3]) box(x, G0, z, x + 0.12, 2.6, z + 0.12, M.chain);
+for (let z = 1; z < MD - 1; z += 3) for (const x of [1, MW - 1.3]) box(x, G0, z, x + 0.12, 2.6, z + 0.12, M.chain);
+for (const y of [1.2, 2.5]) { box(1, y, 1, MW - 1, y + 0.08, 1.08, M.chain); box(1, y, MD - 1.3, MW - 1, y + 0.08, MD - 1.22, M.chain);
+  box(1, y, 1, 1.08, y + 0.08, MD - 1, M.chain); box(MW - 1.3, y, 1, MW - 1.22, y + 0.08, MD - 1, M.chain); }
+{ // radio tower behind the yellow side
+  const cx = 60, cz = 2.6;
+  for (let y = G0; y < MH - 0.5; y += 0.25) { const w = 1.6 - y * 0.09;
+    for (const [sx, sz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) box(cx + sx * w - 0.1, y, cz + sz * w * 0.6 - 0.1, cx + sx * w + 0.1, y + 0.25, cz + sz * w * 0.6 + 0.1, M.metal);
+    if (Math.round(y * 4) % 8 === 0) { box(cx - w, y, cz - w * 0.6, cx + w, y + 0.1, cz - w * 0.6 + 0.1, M.metal); box(cx - w, y, cz + w * 0.6 - 0.1, cx + w, y + 0.1, cz + w * 0.6, M.metal); }
+  }
+}
+{ // red-brick ranch house beyond the north fence
+  const x0 = 44, x1 = 56, z0 = 3, z1 = 9.5;
+  box(x0, G0, z0, x1, 3.0, z1, M.brick); box(x0, G0, z0, x1, 0.6, z1, M.stone);
+  for (let i = 0; i < 4; i++) box(x0 - 0.6 + i * 0.8, 3.0 + i * 0.25, z0 - 0.6 + i * 0.8, x1 + 0.6 - i * 0.8, 3.25 + i * 0.25, z1 + 0.6 - i * 0.8, M.cream);
+  box(x0 + 1, 0.6, z1, x0 + 4, 2.6, z1 + 0.05, M.red); box(x1 - 4, 3.6, z0 + 2, x1 - 3, 4.6, z0 + 3, M.brick);
+}
+{ // neighbour house beyond the south-west fence
+  const x0 = 6, x1 = 16, z0 = 40, z1 = 47;
+  box(x0, G0, z0, x1, 3.0, z1, M.cream); box(x0, G0, z0, x1, 0.6, z1, M.brick);
+  for (let i = 0; i < 6; i++) box(x0 - 0.5, 3.0 + i * 0.25, z0 - 0.5 + i * 0.6, x1 + 0.5, 3.25 + i * 0.25, z1 + 0.5 - i * 0.6, M.roof);
+  for (const x of [8, 12]) { box(x, 1.2, z0 - 0.05, x + 1.5, 2.3, z0, M.glass); }
+}
+for (let i = 0; i < 70; i++) {                              // rocks, shrubs and cacti in the sand
+  const x = 1.5 + ((i * 37.7) % (MW - 3)), z = 1.5 + ((i * 53.3 + i * i * 0.7) % (MD - 3));
+  if (inPoly(x, z) || getV(Math.floor(x / VS), 1, Math.floor(z / VS))) continue;
+  const r = 0.4 + (i % 5) * 0.25;
+  if (i % 4 === 0) { box(x, G0, z, x + 0.3, 2.2, z + 0.3, M.hedge); box(x - 0.5, 1.0, z, x, 1.2, z + 0.3, M.hedge); box(x - 0.5, 1.2, z, x - 0.3, 1.8, z + 0.3, M.hedge); }
+  else if (i % 4 === 1) bush(x, z, 0.5);
+  else { box(x - r, G0, z - r * 0.8, x + r, G0 + r * 0.9, z + r * 0.8, M.stone); box(x - r * 0.5, G0 + r * 0.9, z - r * 0.4, x + r * 0.6, G0 + r * 1.3, z + r * 0.5, M.stone); }
+}
+
+// --- WebGL ----------------------------------------------------------------------
+const cv = document.getElementById('g'), hc = document.getElementById('h'), hx = hc.getContext('2d');
+const gl = cv.getContext('webgl2', { antialias: false });
+if (!gl) document.body.innerHTML = '<p style="color:#ccc;font:16px monospace;padding:20px">WebGL2 is required.</p>';
+
+// pack every volume into one 3D atlas texture (stacked along z, 2 empty slices between)
+const AW = Math.max(...vols.map(v => v.w)), AH = Math.max(...vols.map(v => v.h));
+let AD = 0; for (const v of vols) { v.off = AD; AD += v.d + 2; }
+const atlas = new Uint8Array(AW * AH * AD);
+for (const v of vols) for (let k = 0; k < v.d; k++) for (let y = 0; y < v.h; y++) {
+  const src = v.w * (y + v.h * k), dst = AW * (y + AH * (k + v.off));
+  atlas.set(v.data.subarray(src, src + v.w), dst);
+}
+const NV = vols.length;
+if (NV > 64) throw new Error('too many volumes: ' + NV);
+const VSRC = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0, 1); }`;
+const SCENE = `#version 300 es
+precision highp float; precision highp usampler3D; precision highp sampler3D;
+uniform usampler3D vox; uniform sampler3D den; uniform vec4 vA[64]; uniform ivec4 vB[64]; uniform int nv; uniform vec3 ro, fw, rt, up, sun; uniform vec2 res, fk; uniform vec3 pal[40]; uniform float time;
+uniform sampler2D decTex; uniform vec3 decO[2], decU[2]; uniform vec2 decS[2];
+out vec4 o;
+const vec3 ATL = vec3(${AW}, ${AH}, ${AD}); const float VS = ${VS};
+float h1(vec3 p){ return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + 1.), u.x), u.y);
+}
+float fbm(vec2 p) { float s = 0., a = .5; for (int i = 0; i < 5; i++) { s += a * vnoise(p); p *= 2.03; a *= .5; } return s; }
+float n1(float x){ return vnoise(vec2(x, 7.3)); }
+// Each volume: origin (x, z) + rotation in vA, size + atlas slice offset in vB.
+vec3 toLoc(int k, vec3 p) { vec4 A = vA[k]; vec2 d = p.xz - A.xy; return vec3(d.x * A.z + d.y * A.w, p.y, -d.x * A.w + d.y * A.z) / VS; }
+vec3 dirLoc(int k, vec3 d) { vec4 A = vA[k]; return vec3(d.x * A.z + d.z * A.w, d.y, -d.x * A.w + d.z * A.z); }
+vec3 dirWorld(int k, vec3 l) { vec4 A = vA[k]; return vec3(l.x * A.z - l.z * A.w, l.y, l.x * A.w + l.z * A.z); }
+// Nearest hit over all volumes: slab test against each volume's box, then a voxel DDA inside it.
+bool march(vec3 o0, vec3 rd, float maxT, out float t, out int vk, out ivec3 c, out vec3 n, out uint m) {
+  float best = maxT; bool hit = false; vk = 0; c = ivec3(0); n = vec3(0, 1, 0); m = 0u;
+  for (int k = 0; k < 64; k++) {
+    if (k >= nv) break;
+    ivec4 B = vB[k]; vec3 S = vec3(B.xyz);
+    vec3 lo = toLoc(k, o0), ld = dirLoc(k, rd);
+    ld = mix(ld, vec3(1e-7), lessThan(abs(ld), vec3(1e-7)));
+    vec3 inv = 1. / ld, ta = -lo * inv, tb = (S - lo) * inv, tn = min(ta, tb), tx = max(ta, tb);
+    float t0 = max(max(tn.x, tn.y), max(tn.z, 0.)), t1 = min(min(tx.x, tx.y), tx.z);
+    if (t1 <= t0 || t0 * VS >= best) continue;
+    vec3 p = lo + ld * (t0 + 1e-4);
+    ivec3 cc = clamp(ivec3(floor(p)), ivec3(0), B.xyz - 1);
+    vec3 st = sign(ld), ird = abs(inv);
+    vec3 tm = (st * (vec3(cc) - p) + st * .5 + .5) * ird + t0;
+    vec3 nn = t0 == tn.x ? vec3(-st.x, 0, 0) : t0 == tn.y ? vec3(0, -st.y, 0) : vec3(0, 0, -st.z);
+    float tc = t0; ivec3 s3 = ivec3(st);
+    for (int i = 0; i < 800; i++) {
+      uint mm = texelFetch(vox, ivec3(cc.x, cc.y, cc.z + B.w), 0).r;
+      if (mm > 0u) { if (tc * VS < best) { best = tc * VS; vk = k; c = cc; n = dirWorld(k, nn); m = mm; hit = true; } break; }
+      if (tm.x < tm.y && tm.x < tm.z) { tc = tm.x; tm.x += ird.x; cc.x += s3.x; nn = vec3(-st.x, 0, 0); }
+      else if (tm.y < tm.z) { tc = tm.y; tm.y += ird.y; cc.y += s3.y; nn = vec3(0, -st.y, 0); }
+      else { tc = tm.z; tm.z += ird.z; cc.z += s3.z; nn = vec3(0, 0, -st.z); }
+      if (tc > t1 || tc * VS > best || any(lessThan(cc, ivec3(0))) || any(greaterThanEqual(cc, B.xyz))) break;
+    }
+  }
+  t = best; return hit;
+}
+const vec3 SKYLO = vec3(.62, .73, .90), SKYHI = vec3(.20, .40, .80), FOG = vec3(.80, .78, .74);
+vec3 sky(vec3 rd){
+  float e = max(rd.y, 0.);
+  vec3 c = mix(SKYLO, SKYHI, pow(e, .55));
+  float s = max(dot(rd, sun), 0.);
+  c += vec3(1., .92, .75) * (pow(s, 900.) * 4. + pow(s, 12.) * .22);
+  // double rainbow around the antisolar point (Nuketown's signature sky)
+  float a = degrees(acos(clamp(dot(rd, -sun), -1., 1.)));
+  vec3 bow = vec3(0);
+  if (a > 40. && a < 42.5) bow = clamp(abs(fract((a - 40.) / 2.5 * .8 + vec3(0, .33, .67)) * 6. - 3.) - 1., 0., 1.) * .35;
+  if (a > 50.5 && a < 54.) bow = clamp(abs(fract((54. - a) / 3.5 * .8 + vec3(0, .33, .67)) * 6. - 3.) - 1., 0., 1.) * .18;
+  c += bow * smoothstep(0., .05, rd.y);
+  if (rd.y > .005) {                                     // drifting clouds
+    vec2 uv = rd.xz / (rd.y + .08) * .55 + time * .006;
+    float cl = fbm(uv * 1.3), cov = smoothstep(.52, .74, cl);
+    c = mix(c, vec3(.97) * (.82 + .25 * cl), cov * smoothstep(.0, .1, rd.y) * .95);
+  }
+  // desert mountains
+  float az = atan(rd.z, rd.x);
+  float mh = .03 + .07 * n1(az * 4.) + .03 * n1(az * 13. + 5.);
+  if (rd.y < mh) {
+    float sh = .75 + .35 * vnoise(vec2(az * 40., rd.y * 60.));
+    c = mix(vec3(.58, .44, .38) * sh, FOG, .35 + .45 * (rd.y / mh));
+  }
+  return c;
+}
+// Rectangular tiles with joints and a slight bevel: bricks, slabs, shingles.
+vec3 tiles(vec2 uv, float bw, float bh, vec3 base, vec3 joint, float t, float jw) {
+  float row = floor(uv.y / bh);
+  uv.x += mod(row, 2.) * bw * .5;
+  vec2 id = vec2(floor(uv.x / bw), row);
+  vec2 f = vec2(fract(uv.x / bw) * bw, fract(uv.y / bh) * bh);
+  float e = min(min(f.x, bw - f.x), min(f.y, bh - f.y));
+  float fade = clamp(1.6 - t / 50., 0., 1.);             // keep far joints from shimmering
+  float mortar = (1. - smoothstep(jw, jw * 1.8, e)) * fade;
+  float bevel = mix(1., smoothstep(jw, jw * 4., e) * .14 + .86, fade);
+  base *= (.86 + .22 * hash(id + 17.)) * (.94 + .12 * vnoise(uv * 11.));
+  return mix(base * bevel, joint, mortar);
+}
+// Round things (wheels, tanks, foliage, rocks, mannequins) use a smooth surface: the volume's
+// occupancy sampled with trilinear filtering, surface where it crosses 0.5. Built surfaces stay
+// crisp: inside their own aligned volume every wall face is exactly flat.
+float dens(int k, vec3 pl) { return texture(den, (pl + vec3(0, 0, vB[k].w)) / ATL).r; }
+vec3 gradL(int k, vec3 pl, float e) {
+  vec3 g = vec3(dens(k, pl + vec3(e, 0, 0)) - dens(k, pl - vec3(e, 0, 0)), dens(k, pl + vec3(0, e, 0)) - dens(k, pl - vec3(0, e, 0)),
+                dens(k, pl + vec3(0, 0, e)) - dens(k, pl - vec3(0, 0, e)));
+  return length(g) > 1e-4 ? -normalize(g) : vec3(0, 1, 0);
+}
+bool isRound(uint m) { return m == 14u || m == 23u || m == 29u || m == 16u || m == 30u || m == 32u || m == 15u || m == 17u || m == 36u; }
+bool refine(int k, vec3 lo, vec3 ld, float ta, float tb, out float th) {   // voxel units along the local ray
+  if (dens(k, lo + ld * ta) >= .5) { th = ta; return true; }
+  float prev = ta;
+  for (int i = 1; i <= 16; i++) {
+    float tc = ta + (tb - ta) * float(i) / 16.;
+    if (dens(k, lo + ld * tc) >= .5) {
+      float a = prev, b = tc;
+      for (int j = 0; j < 6; j++) { float mid = (a + b) * .5; if (dens(k, lo + ld * mid) >= .5) b = mid; else a = mid; }
+      th = b; return true;
+    }
+    prev = tc;
+  }
+  return false;
+}
+vec3 albedo(uint m, vec3 p, vec3 n, float t) {
+  vec3 b = pal[m];
+  if (m == 38u || m == 39u) {                             // lettered faces: white text from the decal atlas
+    int k = int(m) - 38;
+    vec3 fn = vec3(-decU[k].z, 0, decU[k].x);
+    if (abs(dot(n, fn)) > .5) {
+      vec3 d = p - decO[k];
+      vec2 q = vec2(dot(d, decU[k]) / decS[k].x, (p.y - decO[k].y) / decS[k].y);
+      if (dot(n, fn) < 0.) q.x = 1. - q.x;
+      if (all(greaterThanEqual(q, vec2(0))) && all(lessThanEqual(q, vec2(1)))) {
+        float a = texture(decTex, vec2(q.x, (float(k) + 1. - q.y) * .5)).r;
+        return mix(b * (.9 + .15 * vnoise(p.xz * 5.)), vec3(.95), a);
+      }
+    }
+    return b * (.92 + .12 * vnoise(p.xz * 5. + p.y));
+  }
+  vec3 tg = length(n.xz) > 1e-3 ? normalize(vec3(-n.z, 0, n.x)) : vec3(1, 0, 0);
+  vec2 uv = abs(n.y) > .5 ? p.xz : vec2(dot(p, tg), p.y);
+  float pn = vnoise(p.xz * 3.1 + p.y * 1.7) * .6 + vnoise(p.zy * 9.3 - p.x * 2.3) * .4;   // smooth grain, no squares
+  float fade = clamp(1.6 - t / 50., 0., 1.);
+  bool top = abs(n.y) > .5;
+  if (m == 4u) {                                          // clapboard siding (green house)
+    if (top) return b * (.9 + .2 * pn);
+    float f = fract(uv.y / .2);
+    return b * (.9 + .15 * pn) * (.86 + .14 * f) * (1. - .3 * (1. - smoothstep(0., .1, f)) * fade);
+  }
+  if (m == 5u || m == 10u) {                              // vertical board and batten (yellow house, fences)
+    if (top) return b * (.9 + .2 * pn);
+    float f = fract(uv.x / (m == 5u ? .3 : .15)), e = min(f, 1. - f);
+    return b * (.88 + .2 * vnoise(vec2(uv.x * 8., uv.y * 30.))) * (1. - .3 * (1. - smoothstep(0., .08, e)) * fade);
+  }
+  if (m == 7u) return tiles(top ? p.zx : uv, .4, .2, b, b * .5, t, .015);                  // shingles
+  if (m == 8u) return tiles(uv, .24, .08, b, vec3(.7, .67, .62), t, .008);                // brick
+  if (m == 32u) return tiles(uv, .45, .25, b, b * .6, t, .02);                            // stone
+  if (m == 36u) return tiles(uv, .5, .22, b, b * .55, t, .03);                            // sandbags
+  if (m == 9u || m == 27u) {                              // planks / crates
+    vec2 q = top ? p.xz : uv;
+    float f = fract(q.x / .2), line = (1. - smoothstep(0., .08, min(f, 1. - f))) * fade;
+    float grain = .85 + .3 * vnoise(vec2(q.x * 6., q.y * 40.));
+    return b * grain * (1. - .35 * line) * (.9 + .2 * hash(vec2(floor(q.x / .2), 3.)));
+  }
+  if (m == 37u) { float f = fract(uv.y / .3); return b * (.85 + .3 * f) * (.92 + .1 * pn); }   // ribbed door panels
+  if (m == 3u) return tiles(uv, 1.5, 1.5, b, b * .7, t, .015);                           // concrete slabs
+  if (m == 1u) return b * (.8 + .35 * vnoise(p.xz / 4.)) * (.88 + .24 * vnoise(p.xz * 6.));
+  if (m == 2u) return b * (.8 + .3 * vnoise(p.xz * 9.)) * (.92 + .12 * vnoise(p.xz * .7));
+  if (m == 18u) return b * (.8 + .3 * vnoise(p.xz * 2.)) * (.9 + .15 * vnoise(p.xz * 11.));
+  if (m == 16u || m == 30u) return b * (.65 + .65 * vnoise(p.xz * 4.3 + p.y * 3.1));
+  if (m == 17u) return b * (.75 + .4 * vnoise(vec2((p.x + p.z) * 18., p.y * 1.5)));
+  if (m == 23u || m == 20u) return b * (.85 + .35 * vnoise(vec2(uv.x * 2., uv.y * 14.)));   // brushed metal
+  if (m == 25u) return b * (.7 + .5 * pow(vnoise(vec2(uv.x + uv.y, 0.) * 3.), 2.));       // glass streaks
+  if (m == 11u || m == 12u || m == 13u || m == 31u || m == 34u) return b * (.94 + .1 * pn);   // paint
+  return b * (.88 + .24 * pn);
+}
+void main(){
+  vec2 uv = gl_FragCoord.xy / res * 2. - 1.;
+  vec3 rd = normalize(fw + uv.x * fk.x * rt + uv.y * fk.y * up);
+  float t; int vk; ivec3 c; vec3 nf; uint m; vec3 col;
+  if (march(ro, rd, 220., t, vk, c, nf, m)) {
+    vec3 hp = ro + rd * t, n = nf;
+    if (isRound(m)) {                                     // smooth surface around the hit
+      vec3 lo = toLoc(vk, ro), ld = dirLoc(vk, rd); float tv = t / VS, ts;
+      if (refine(vk, lo, ld, max(tv - 1.2, 0.), tv + 1.8, ts)) { t = ts * VS; hp = ro + rd * t; n = dirWorld(vk, gradL(vk, lo + ld * ts, .8)); }
+    } else if (m == 7u) {                                 // roofs: smooth the steps into a true slope
+      vec3 lo = toLoc(vk, ro), ld = dirLoc(vk, rd); float tv = t / VS, ts;
+      if (refine(vk, lo, ld, max(tv - 1.5, 0.), tv + 1.5, ts)) { t = ts * VS; hp = ro + rd * t; }
+      vec3 nl = gradL(vk, toLoc(vk, hp) - dirLoc(vk, nf) * .5, 2.), al = abs(nl);
+      if (al.x > .8) nl = vec3(sign(nl.x), 0, 0); else if (al.z > .8) nl = vec3(0, 0, sign(nl.z));
+      else if (al.x > al.z) nl.z = 0.; else nl.x = 0.;
+      if (nl.y > -.5) n = dirWorld(vk, normalize(nl));
+    }
+    if (dot(n, rd) > 0.) n = normalize(n - rd * dot(n, rd) * 1.01);   // keep shading normals facing the viewer
+    vec3 alb = albedo(m, hp, n, t);
+    float lam = max(dot(n, sun), 0.), sh = 1.;
+    if (lam > 0.) { float st; int k2; ivec3 cc; vec3 nn; uint mm; if (march(hp + nf * .01 + n * VS * .6, sun, 60., st, k2, cc, nn, mm)) sh = 0.; }
+    // contact occlusion: how full the volume is a little way out along the normal
+    float ao = 0.;
+    for (int k = 1; k <= 3; k++) ao += dens(vk, toLoc(vk, hp + nf * .01 + n * VS * (.6 + 1.2 * float(k)))) / float(k);
+    ao = clamp(ao * .4, 0., .45);
+    vec3 amb = vec3(.55, .64, .82) * (.48 + .14 * n.y) * (1. - ao);
+    col = alb * (amb + vec3(1., .95, .84) * 1.05 * lam * sh);
+    if (m == 23u || m == 25u || m == 11u || m == 12u || m == 31u || m == 34u || m == 13u) {   // paint, chrome, glass: sun glint
+      float sp = pow(max(dot(reflect(rd, n), sun), 0.), m == 23u || m == 25u ? 40. : 90.);
+      col += vec3(1., .95, .85) * sp * sh * (m == 23u || m == 25u ? .9 : .45);
+    }
+    if (m == 29u) col = pal[m] * 1.3;                     // lamp heads glow
+    float fg = t < 45. ? 0. : 1. - exp(-(t - 45.) / 120.);
+    col = mix(col, SKYLO, clamp(fg, 0., 1.));
+  } else if (rd.y < 0.) {                                 // desert floor beyond the fence
+    t = (0.25 - ro.y) / rd.y; vec3 p = ro + rd * t;
+    vec3 alb = vec3(.78, .66, .48) * (.8 + .3 * vnoise(p.xz * .4)) * (.9 + .15 * vnoise(p.xz * 3.));
+    col = alb * (vec3(.55, .64, .82) * .62 + vec3(1., .95, .84) * 1.05 * max(sun.y, 0.));
+    col = mix(col, FOG, clamp(1. - exp(-t / 90.), 0., 1.));
+  } else col = sky(rd);
+  o = vec4(col, 1);
+}`;
+const POST = `#version 300 es
+precision highp float;
+uniform sampler2D scene, font; uniform vec2 res, cell; uniform float ng, glyph;
+out vec4 o;
+void main(){
+  vec2 fc = gl_FragCoord.xy;
+  vec3 c = texture(scene, fc / res).rgb;
+  if (glyph > 0.) {                                      // ASCII overlay: one glyph per cell, chosen by the cell's brightness
+    vec2 cl = floor(fc / cell);
+    vec3 cs = texture(scene, (cl + .5) * cell / res).rgb;
+    float gi = floor(clamp(dot(cs, vec3(.3, .59, .11)), 0., .999) * ng);
+    vec2 l = fract(fc / cell); l.y = 1. - l.y;
+    float mask = texture(font, vec2((gi + l.x) / ng, l.y)).r;
+    c *= 1. + mask * glyph;
+  }
+  o = vec4(c, 1);
+}`;
+function prog(fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, VSRC], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const nm = gl.getActiveUniform(p, i).name.replace('[0]', ''); u[nm] = gl.getUniformLocation(p, nm); }
+  return { p, u };
+}
+const sceneP = prog(SCENE), postP = prog(POST);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+
+const voxTex = gl.createTexture();                   // material ids, nearest
+gl.bindTexture(gl.TEXTURE_3D, voxTex);
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8UI, AW, AH, AD, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, atlas);
+for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, k, gl.NEAREST);
+const denTex = gl.createTexture();                   // occupancy 0/1, trilinear-filtered: smooth round things
+gl.bindTexture(gl.TEXTURE_3D, denTex);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, AW, AH, AD, 0, gl.RED, gl.UNSIGNED_BYTE, atlas.map(v => v ? 255 : 0));
+for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, k, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+const volA = new Float32Array(vols.flatMap(v => [v.ox, v.oz, v.c, v.s])), volB = new Int32Array(vols.flatMap(v => [v.w, v.h, v.d, v.off]));
+
+const RAMP = ' .:-=+*#%@', FS = 13;
+const decTex = (() => {                   // lettering atlas: row 0 the welcome sign, row 1 the bus header
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, 512, 256); x.fillStyle = '#fff'; x.textBaseline = 'middle';
+  x.font = 'bold 50px Georgia, "Times New Roman", serif';
+  x.textAlign = 'left'; x.fillText('Welcome', 40, 40); x.font = 'bold 36px Georgia, serif'; x.fillText('to', 318, 54);
+  x.font = 'bold 50px Georgia, "Times New Roman", serif'; x.textAlign = 'right'; x.fillText('Nuketown', 470, 96);
+  x.textAlign = 'center'; x.font = 'bold 84px "Arial Narrow", Arial, sans-serif'; x.fillText('SCHOOL BUS', 256, 194);
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+})();
+const GLYPH_MODES = [0, 0.08, 0.45], GLYPH_NAMES = ['off', 'subtle', 'strong'];
+let glyphMode = 1;                        // G cycles off / subtle / strong
+let RS = 1, autoRS = true, frameMsAvg = 16;   // render scale in CSS pixels; adapts to frame rate, [ ] nudge it
+let sceneTex, fontTex, fontKey = '', fbo = gl.createFramebuffer(), dpr = 1, cellW, cellH, rw = 0, rh = 0;
+function tex2d(w, h, src, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, filter);
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function resize() {
+  dpr = Math.min(2, devicePixelRatio || 1);
+  hc.width = innerWidth * dpr | 0; hc.height = innerHeight * dpr | 0;    // HUD stays crisp at device resolution
+  hx.font = `bold ${Math.round(FS * dpr)}px "Cascadia Mono", Consolas, Menlo, monospace`;
+  cellW = Math.ceil(hx.measureText('M').width); cellH = Math.ceil(FS * dpr * 1.2);
+  drawMinimapBase();
+}
+function glResize() {                     // the 3D view renders in CSS pixels times RS
+  const w = Math.max(1, Math.round(innerWidth * RS)), h = Math.max(1, Math.round(innerHeight * RS));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  if (rw !== w || rh !== h) {
+    if (sceneTex) gl.deleteTexture(sceneTex);
+    sceneTex = tex2d(w, h, null, gl.LINEAR);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+    rw = w; rh = h;
+  }
+  const cw = Math.max(2, Math.round(cellW / dpr * RS)), ch = Math.max(3, Math.round(cellH / dpr * RS)), key = cw + 'x' + ch;
+  if (key !== fontKey) {                  // ASCII ramp atlas, rebuilt when the cell size changes
+    const c = document.createElement('canvas'); c.width = cw * RAMP.length; c.height = ch;
+    const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height);
+    x.fillStyle = '#fff'; x.textBaseline = 'top'; x.font = Math.max(4, Math.round(FS * RS)) + 'px "Cascadia Mono", Consolas, Menlo, monospace';
+    for (let i = 0; i < RAMP.length; i++) x.fillText(RAMP[i], i * cw, 0);
+    if (fontTex) gl.deleteTexture(fontTex); fontTex = tex2d(0, 0, c, gl.LINEAR); fontKey = key;
+  }
+  return [cw, ch];
+}
+function adaptRS(dt) {
+  if (!autoRS) return;
+  frameMsAvg += (dt * 1000 - frameMsAvg) * 0.05;
+  if (frameMsAvg > 19 && RS > 0.4) { RS = Math.max(0.4, RS - 0.05); frameMsAvg = 16; }
+  else if (frameMsAvg < 14.5 && RS < 1) { RS = Math.min(1, RS + 0.05); frameMsAvg = 16; }
+}
+
+// --- player ----------------------------------------------------------------------
+const SPAWNS = [
+  { name: 'GREEN', x: PX(90, 300)[0], z: PX(90, 300)[1], yaw: 0.2 },
+  { name: 'YELLOW', x: PX(1065, 300)[0], z: PX(1065, 300)[1], yaw: Math.PI - 0.1 },
+];
+const P = { x: 0, y: G0, z: 0, vy: 0, yaw: 0, pitch: 0, ground: false, eye: G0 + 1.6 };
+let spawnIdx = 0;
+function spawn(i) { const s = SPAWNS[i]; Object.assign(P, { x: s.x, y: G0, z: s.z, vy: 0, yaw: s.yaw, pitch: 0 }); P.eye = P.y + 1.6; }
+const R = 0.3, PH = 1.75, EYE = 1.6;
+function hits(x, y, z) {                                       // samples the player's box against every volume
+  for (let yy = y + 0.01; ; yy = Math.min(yy + 0.2, y + PH - 0.01)) {
+    for (let dz = -R; dz <= R + 1e-6; dz += R / 2) for (let dx = -R; dx <= R + 1e-6; dx += R / 2) if (solidAt(x + dx, yy, z + dz)) return true;
+    if (yy >= y + PH - 0.011) return false;
+  }
+}
+function inBounds(x, z) {
+  return inPoly(x - R, z - R) && inPoly(x + R, z - R) && inPoly(x - R, z + R) && inPoly(x + R, z + R);
+}
+function moveAxis(dx, dz) {
+  const nx = P.x + dx, nz = P.z + dz;
+  if (!inBounds(nx, nz)) return;
+  if (!hits(nx, P.y, nz)) { P.x = nx; P.z = nz; return; }
+  for (let k = 1; k <= 2; k++) {                               // on the ground: stairs and kerbs; in the air: mantle a ledge                               // step up to 0.5 m (stairs, kerbs, sills)
+    const up = (Math.floor(P.y / VS + 1e-4) + k) * VS;
+    if (!hits(nx, up, nz)) { P.x = nx; P.z = nz; P.y = up; return; }
+  }
+}
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') { spawnIdx ^= 1; spawn(spawnIdx); }
+  if (e.code === 'KeyM') showMap = !showMap;
+  if (e.code === 'KeyG') glyphMode = (glyphMode + 1) % GLYPH_MODES.length;
+  if (e.code === 'BracketLeft') { autoRS = false; RS = Math.max(0.3, RS - 0.1); }
+  if (e.code === 'BracketRight') { autoRS = false; RS = Math.min(1, RS + 0.1); }
+  if (e.code === 'Space' || e.code === 'Tab') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+cv.addEventListener('click', () => cv.requestPointerLock && cv.requestPointerLock());
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== cv) return;
+  P.yaw += e.movementX * 0.0025;
+  P.pitch = Math.max(-1.45, Math.min(1.45, P.pitch - e.movementY * 0.0025));
+});
+function update(dt) {
+  const fx = Math.cos(P.yaw), fz = Math.sin(P.yaw);
+  let mf = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  let ms = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  if (document.pointerLockElement !== cv) P.yaw += ((keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0)) * 2.2 * dt;
+  const len = Math.hypot(mf, ms) || 1, sp = (keys.ShiftLeft || keys.ShiftRight ? 7 : 4.2) * dt / len;
+  const dx = (fx * mf - fz * ms) * sp, dz = (fz * mf + fx * ms) * sp;
+  const n = Math.ceil(Math.max(Math.abs(dx), Math.abs(dz)) / 0.2) || 1;
+  for (let i = 0; i < n; i++) { moveAxis(dx / n, 0); moveAxis(0, dz / n); }
+  if (P.ground && keys.Space) { P.vy = 6.4; P.ground = false; }
+  P.vy -= 18 * dt;
+  const ny = P.y + P.vy * dt;
+  if (hits(P.x, ny, P.z)) {
+    if (P.vy < 0) { P.y = Math.floor(ny / VS + 1) * VS; P.ground = true; while (hits(P.x, P.y, P.z)) P.y += VS; }
+    P.vy = 0;
+  } else { P.y = ny; P.ground = false; }
+  P.eye += (P.y + EYE - P.eye) * Math.min(1, dt * 18);         // smooth step-ups
+}
+
+// --- zones & HUD -----------------------------------------------------------------
+function zone() {
+  const up = P.y > 3 ? ' - UPSTAIRS' : '';
+  let [u, v] = toL(P.x, P.z, FG);
+  if (u >= 0 && u < 11 && v >= 0 && v < 7.5) return 'GREEN HOUSE' + up;
+  if (u >= 3.6 && u < 8.1 && v >= 7.5 && v < 13) return 'GREEN GARAGE';
+  const gu = u;
+  [u, v] = toL(P.x, P.z, FY);
+  if (u >= 0 && u < 11.5 && v >= 0 && v < 7.8) return 'YELLOW HOUSE' + up;
+  if (u >= 4.4 && u < 9.9 && v >= -5.4 && v < 0) return 'YELLOW GARAGE';
+  if (u >= 11.5 && u < 14.8 && v >= 0 && v < 5.5 && P.y > 3) return 'YELLOW DECK';
+  if (u > 11.5) return 'YELLOW YARD';
+  if (gu < 0) return 'GREEN YARD';
+  if (Math.abs(P.x - roadX(P.z)) < 8) return P.z > 36 ? 'CUL-DE-SAC' : 'STREET';
+  return P.x < roadX(P.z) ? 'GREEN FRONT LAWN' : 'YELLOW FRONT LAWN';
+}
+let showMap = true;
+const mapC = document.createElement('canvas'), MAPS = 1;   // minimap: 1 px block per voxel column, scaled
+function drawMinimapBase() {
+  mapC.width = W; mapC.height = D;
+  const mx = mapC.getContext('2d'), img = mx.createImageData(W, D), top = new Float32Array(W * D).fill(-1), mat = new Uint8Array(W * D);
+  for (const v of vols) for (let k = 0; k < v.d; k++) for (let i = 0; i < v.w; i++) {
+    let y = v.h - 1; for (; y >= 0; y--) if (volGet(v, i, y, k)) break;
+    if (y < 0) continue;
+    const [x, z] = toW((i + 0.5) * VS, (k + 0.5) * VS, v), px = Math.floor(x / VS), pz = Math.floor(z / VS), j = pz * W + px;
+    if (px < 0 || pz < 0 || px >= W || pz >= D || y <= top[j]) continue;
+    top[j] = y; mat[j] = volGet(v, i, y, k);
+  }
+  for (let j = 0; j < W * D; j++) {
+    const c = PAL[mat[j]], s = 0.55 + 0.45 * Math.min(1, Math.max(0, top[j]) / 40), i = j * 4;
+    img.data[i] = c[0] * 255 * s; img.data[i + 1] = c[1] * 255 * s; img.data[i + 2] = c[2] * 255 * s;
+    img.data[i + 3] = inPoly(((j % W) + .5) * VS, (Math.floor(j / W) + .5) * VS) ? 235 : 120;
+  }
+  mx.putImageData(img, 0, 0);
+}
+function drawHud(fps) {
+  hx.clearRect(0, 0, hc.width, hc.height);
+  const fpx = Math.round(FS * dpr);
+  hx.font = `bold ${fpx}px "Cascadia Mono", Consolas, Menlo, monospace`; hx.textBaseline = 'top';
+  const txt = (s, x, y, c) => { hx.fillStyle = 'rgba(0,0,0,.6)'; hx.fillText(s, x + dpr, y + dpr); hx.fillStyle = c; hx.fillText(s, x, y); };
+  txt('NUKETOWN  //  1991', cellW, cellH * 0.6, '#ffd24a');
+  txt(zone(), cellW, cellH * 1.8, '#e8e8e8');
+  const dirs = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'];
+  const a = ((P.yaw % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  txt(`[ ${dirs[Math.round(a / (Math.PI / 4)) % 8]} ]`, hc.width / 2 - cellW * 3, cellH * 0.6, '#cfe');
+  const cx = hc.width / 2, cy = hc.height / 2;
+  hx.fillStyle = '#fff'; hx.fillRect(cx - 7 * dpr, cy - dpr / 2, 5 * dpr, dpr); hx.fillRect(cx + 2 * dpr, cy - dpr / 2, 5 * dpr, dpr);
+  hx.fillRect(cx - dpr / 2, cy - 7 * dpr, dpr, 5 * dpr); hx.fillRect(cx - dpr / 2, cy + 2 * dpr, dpr, 5 * dpr);
+  const help = document.pointerLockElement === cv
+    ? 'WASD move  SHIFT sprint  SPACE jump  R swap spawn  M map  G glyphs'
+    : 'CLICK to look around  -  WASD move  SHIFT sprint  SPACE jump  R swap spawn  M map  G glyphs';
+  txt(help, cellW, hc.height - cellH * 1.6, '#9aa');
+  txt(`${fps | 0} fps  ${Math.round(RS * 100)}%  glyphs ${GLYPH_NAMES[glyphMode]}`, hc.width - cellW * 32, hc.height - cellH * 1.6, '#677');
+  if (showMap) {
+    const s = MAPS * dpr, mw = W * s, mh = D * s, ox = hc.width - mw - cellW, oy = cellH * 0.6;
+    hx.imageSmoothingEnabled = false;
+    hx.fillStyle = 'rgba(0,0,0,.5)'; hx.fillRect(ox - 3 * dpr, oy - 3 * dpr, mw + 6 * dpr, mh + 6 * dpr);
+    hx.drawImage(mapC, ox, oy, mw, mh);
+    const px = ox + P.x / VS * s, pz = oy + P.z / VS * s;
+    hx.save(); hx.translate(px, pz); hx.rotate(P.yaw);
+    hx.fillStyle = '#ff3b3b'; hx.beginPath(); hx.moveTo(7 * dpr, 0); hx.lineTo(-4 * dpr, 4 * dpr); hx.lineTo(-4 * dpr, -4 * dpr); hx.fill();
+    hx.restore();
+  }
+}
+
+// --- frame -----------------------------------------------------------------------
+const SUN = (() => { const v = [-0.55, 0.45, -0.7], l = Math.hypot(...v); return v.map(c => c / l); })();
+const palFlat = new Float32Array(PAL.flat());
+let last = performance.now(), fpsS = 60;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; fpsS += (1 / Math.max(dt, 1e-3) - fpsS) * 0.05;
+  update(dt);
+  const cp = Math.cos(P.pitch), f = [cp * Math.cos(P.yaw), Math.sin(P.pitch), cp * Math.sin(P.yaw)];
+  const r = [-f[2], 0, f[0]], rl = Math.hypot(r[0], r[2]); r[0] /= rl; r[2] /= rl;
+  const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  const th = Math.tan(37 * Math.PI / 180);
+  adaptRS(dt);
+  const [cw, ch] = glResize();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, rw, rh);
+  gl.useProgram(sceneP.p); const su = sceneP.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, voxTex); gl.uniform1i(su.vox, 0);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, denTex); gl.uniform1i(su.den, 2);
+  gl.uniform4fv(su.vA, volA); gl.uniform4iv(su.vB, volB); gl.uniform1i(su.nv, NV);
+  gl.uniform3f(su.ro, P.x, P.eye, P.z); gl.uniform3fv(su.fw, f); gl.uniform3fv(su.rt, r); gl.uniform3fv(su.up, u);
+  gl.uniform3fv(su.sun, SUN); gl.uniform2f(su.res, rw, rh); gl.uniform1f(su.time, now / 1000);
+  gl.uniform2f(su.fk, th * rw / rh, th); gl.uniform3fv(su.pal, palFlat);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, decTex); gl.uniform1i(su.decTex, 1);
+  gl.uniform3fv(su.decO, decals.flatMap(d => d.o)); gl.uniform3fv(su.decU, decals.flatMap(d => d.u));
+  gl.uniform2fv(su.decS, decals.flatMap(d => [Math.abs(d.w), d.h]));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, rw, rh);
+  gl.useProgram(postP.p); const pu = postP.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneTex); gl.uniform1i(pu.scene, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, fontTex); gl.uniform1i(pu.font, 1);
+  gl.uniform2f(pu.res, rw, rh); gl.uniform2f(pu.cell, cw, ch); gl.uniform1f(pu.ng, RAMP.length); gl.uniform1f(pu.glyph, GLYPH_MODES[glyphMode]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  drawHud(fpsS);
+  requestAnimationFrame(frame);
+}
+addEventListener('resize', resize);
+resize(); spawn(0); requestAnimationFrame(frame);
+</script>
+</body>
+</html>

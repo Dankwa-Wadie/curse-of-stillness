@@ -1,0 +1,8 @@
+{
+  "name": "ascii-gate-capture",
+  "private": true,
+  "type": "module",
+  "description": "Scripted, deterministic screenshots and proof videos of ASCII Gate",
+  "scripts": { "capture": "node capture.mjs" },
+  "dependencies": { "playwright-core": "^1.50.0" }
+}

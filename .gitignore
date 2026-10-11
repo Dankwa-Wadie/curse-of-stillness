@@ -9,3 +9,7 @@ brag-output/
 .AppleDouble
 .LSOverride
 ._*
+
+# Capture tool deps and output
+node_modules/
+tools/capture/out/

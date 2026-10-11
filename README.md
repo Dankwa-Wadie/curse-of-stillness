@@ -91,7 +91,7 @@ By decoupling the internal ray-marching resolution from the canvas display size 
 ---
 
 ### 8. Final Overview
-Everything is self-contained in a single, zero-dependency file:
+Zero dependencies: `index.html` plus plain scripts in [`src/`](src/), one per system (world, GPU renderer, player, snail, traversal, zones, story, views, main loop):
 
 ![Final Stats Overview](images/09_final_stats_overview.jpg)
 
@@ -123,6 +123,18 @@ git clone https://github.com/Dankwa-Wadie/ansi_game.git
 cd ansi_game
 open index.html # On macOS, or double-click index.html in file explorer
 ```
+
+### Proof capture (optional, dev only)
+
+[`tools/capture`](tools/capture/capture.mjs) plays a scripted run in headless Chrome on the real GPU and records it. The game's clock and `Math.random` are replaced before load, so the same scenario and seed always render the same frames. That makes before/after comparisons exact.
+
+```bash
+cd tools/capture && npm install
+node capture.mjs tour                # out/tour/proof.mp4 + sheet.jpg (one tile per second)
+node capture.mjs tour --shots-only   # just the named shots as PNGs, a few seconds faster
+```
+
+Options: `--seconds N`, `--fps 30`, `--size 1280x720`, `--seed 1`, `--headed`. Scenarios live in [`tools/capture/scenarios/`](tools/capture/scenarios/tour.mjs) as timed key holds, presses, view turns and named shots. The run exits non-zero if the page logs any errors.
 
 ---
 
